@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, unquote
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 MIN_GIT = (2, 24)
 SETTINGS_FILE = "docs-warden.json"
 HOOK_MARK = "# docs-warden shim"
@@ -529,6 +529,10 @@ def heading_text(raw: str) -> str:
             chunk = html.unescape(chunk)
         out.append(chunk)
     return "".join(out).strip()
+
+
+def ere_escape(value: str) -> str:
+    return re.sub(r"([.\[\]()*+?{}|^$\\])", r"\\\1", value)
 
 
 def github_slug(raw: str) -> str:
@@ -1606,13 +1610,16 @@ class Warden:
         """
         by_suffix, by_name, folder_suffix = defaultdict(set), defaultdict(set), defaultdict(set)
         under = defaultdict(list)
-        patterns = set()
+        extensions, bare_names = set(), set()
         for asset in assets:
             parts = asset.split("/")
             name = parts[-1]
             by_name[name].add(asset)
             stem, dot, ext = name.rpartition(".")
-            patterns.add("." + ext if dot and stem else name)
+            if dot and stem:
+                extensions.add(ext)
+            else:
+                bare_names.add(name)
             if len(parts) >= 2:
                 by_suffix["/".join(parts[-2:])].add(asset)
             for i in range(2, len(parts)):
@@ -1621,19 +1628,19 @@ class Warden:
                     suffix = "/".join(parts[i - 2:i])
                     folder_suffix[suffix].add(folder)
                     under[folder].append(asset)
-                    patterns.add(suffix)
         mentions = defaultdict(set)
-        if not patterns:
+        if not assets:
             return mentions
+        # One short extended regular expression: git grep slows down sharply with many
+        # patterns, above all on the index. It selects lines that mention an asset
+        # extension, an extensionless asset name or an asset folder; Python does the rest.
+        alternatives = []
+        if extensions:
+            alternatives.append(r"\.(" + "|".join(sorted(ere_escape(e) for e in extensions)) + r")([^A-Za-z0-9_]|$)")
+        alternatives += [ere_escape(n) for n in sorted(bare_names)]
+        alternatives += sorted({ere_escape(posixpath.basename(f)) + "/" for f in self.cfg.asset_folders})
         pathspecs = [".", f":(exclude){self.cfg.docs}/attic"] + self.own_excludes()
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="surrogateescape",
-                                         suffix=".txt", delete=False) as fh:
-            fh.write("\n".join(sorted(patterns)) + "\n")
-            pattern_file = fh.name
-        try:
-            hits = self.snap.grep(["-F", "-f", pattern_file], pathspecs)
-        finally:
-            os.unlink(pattern_file)
+        hits = self.snap.grep(["-E", "-e", "|".join(alternatives)], pathspecs)
         for referrer, _line, content in hits:
             folder_of_referrer = posixpath.dirname(referrer)
             is_document = referrer.endswith(".md")
@@ -2284,7 +2291,7 @@ def command_assets(args, root: str) -> int:
 
 SHIM = """#!/bin/sh
 {mark}: checks the documentation in what is being committed.
-# Installed by `warden.py install-hooks`; see docs/spec/linter.md of docs-warden.
+# Installed by `warden.py install-hooks`; see the linter spec of docs-warden.
 dir=$(dirname "$0")
 if [ -x "$dir/{name}.local" ]; then "$dir/{name}.local" "$@" || exit $?; fi
 root=$(git rev-parse --show-toplevel) || exit 1

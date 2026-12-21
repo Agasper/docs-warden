@@ -38,7 +38,7 @@ Plugins are loaded from the working tree in both modes.
 - references from code to documents;
 - mentions of assets.
 
-The asset search looks for file extensions and folder names, not for every asset name, so it does not slow down as assets multiply.
+The asset search is one short extended regular expression: the extensions of the assets, their extensionless names and the names of the asset folders. git grep slows down sharply with many patterns, above all on the index, so the expression does not grow with the number of assets; matching lines to particular files happens in Python.
 
 ## Commands
 
@@ -328,7 +328,8 @@ These rules are kept by people and agents:
 ## Tried and dropped
 
 - **Three separate `git grep` runs for asset mentions** (2026-12): by path suffix, by bare name, and by folder with an extended regular expression. On a repository of about six thousand files they took 3.3 seconds. One fixed-string search with matching in Python takes about 0.7.
-- **Searching for every asset name** (2026-12). The search grew with the number of assets: 2.6 seconds for about 1400 names. Searching for extensions and folder names and matching in Python takes a fraction of that.
+- **Searching for every asset name** (2026-12). The search grew with the number of assets: 2.6 seconds for about 1400 names.
+- **Many fixed-string patterns on the index** (2026-12). With about 400 patterns, `git grep --cached` took 96 seconds on a repository of about eight thousand files; a regular expression with a few hundred alternatives did not finish in two minutes. One expression with about twenty alternatives takes about a second.
 - **Reading the working tree's `.gitignore` in the staged check** (2026-12). An unstaged edit to `.gitignore` or a personal exclude file changed whether a link counted as broken or as a local result.
 
 ## Related plans
