@@ -198,6 +198,7 @@ The linter checks that the file and the heading exist. Section numbers (`§11`) 
 - **It can be emptied at any time.** So nothing in it may be needed later. Whoever works there keeps it clean: a result that has been read is deleted, and anything worth keeping is moved to its permanent place at once.
 - **Documents never link into it.** A report records the outcome as text and keeps a reference file next to the document.
 - **Everything else is tracked in git, including the making of content:** iterations, sources, prompts, recordings. Otherwise the work cannot be reproduced.
+- **Sources of content live with the product, outside `docs/`,** for example in a top-level `media/` folder next to the code. The `assets/` folder of the documentation holds only what documents use. The two differ in purpose and life: an asset is deleted with its document, a source with its content.
 - **The machine's environment has its own ignored folder** (secrets, keys, service data), which is never emptied and holds no work materials.
 
 **Why.** A folder that is both trash and archive is never emptied and never trusted. The attic is the opposite case: it is tracked and kept, just not maintained.
