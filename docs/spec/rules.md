@@ -114,13 +114,13 @@ Each rule is written as **problem → rule → why**.
 
 ## 6. Forms the machine checks
 
-These forms are written so that a linter can verify them (see [the linter plan](../plans/linter.md)).
+These forms are written so that a linter can verify them. How the linter of this repository checks each form: [linter](linter.md).
 
 ### 6.1 References to code
 
 **Rule.** A reference to code is a contract only in two forms: a Markdown link to the file, or a path from the repository root in backticks: `` `src/Sim/World.cs` ``. Both must resolve. Short file names, glob patterns, file extensions and command examples are plain text and are not checked.
 
-A current document references a line only together with a symbol that stands on it: `` `src/Sim/World.cs:710 → SquadSenses` ``. A bare line number is an error. Reports use commit permalinks instead (§4).
+A current document references a line only together with a symbol that stands on it: `` `src/Sim/World.cs:710 → SquadSenses` ``. A bare line number is an error. Reports use commit permalinks instead (§4). Plans may name files that do not exist yet, so their paths are not checked.
 
 **Why.** Line numbers drift silently: the file and the line are still there, but the line holds something else. When this check was introduced in one project, three of eight line references pointed 17 to 100 lines away from their target. Short names are ambiguous: one repository had eight files named `appsettings.json`.
 
@@ -135,7 +135,12 @@ A current document references a line only together with a symbol that stands on 
    `name`, `name`, `name`
    ```
 
-2. **A single value under a marker:** `<!-- lint:value source=<name> -->` followed by the value.
+2. **A single value between markers** on one line:
+
+   ```
+   Slots: <!-- lint:value source=<name> -->3<!-- /lint:value -->
+   ```
+
 3. **A generated block.** The linter renders the block from the source and compares it with the text between the markers. A project command rewrites the block.
 
    ```
@@ -150,7 +155,13 @@ A source is either a simple expression in the marker (a regular expression over 
 
 ### 6.3 References from code to documents
 
-**Rule.** Code refers to a document by its path from the repository root and a heading anchor: `docs/spec/tech/config.md#activation`. The linter checks that the file and the heading exist. Section numbers (`§11`) are allowed only while a project migrates: after a document is split, the same number can name a different rule.
+**Rule.** Code refers to a document by its path from the repository root and a heading anchor:
+
+```
+// Activation order: docs/spec/tech/config.md#activation
+```
+
+The linter checks that the file and the heading exist. Section numbers (`§11`) are allowed only while a project migrates: after a document is split, the same number can name a different rule.
 
 ### 6.4 The index
 

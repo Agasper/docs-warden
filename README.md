@@ -1,24 +1,24 @@
 # docs-warden
 
-Rules for keeping a project's documentation easy to search and true to the code, and (planned) a linter that checks them on every commit.
+Rules for keeping a project's documentation easy to search and true to the code, and a linter that checks them on every commit.
 
 Written for projects where people and coding agents (Claude Code, Codex) write the documentation together and it grows faster than anyone can reread it.
 
-**Status:** draft 0.2. The rules are in use; the linter is planned and not built yet.
+**Status:** rules 0.2, linter 0.1. The linter checks everything listed below; commands for renaming documents and setting up projects are [planned](docs/plans/linter.md).
 
 ## The idea in one table
 
-Every text answers one question, and the question decides the folder:
+Every text answers one question, and the question decides its folder inside `docs/`:
 
 | Folder | Answers |
 |---|---|
-| `docs/spec/` | How does it work now, and why this way? Only what is in force in the main branch. |
-| `docs/guides/` | How do I do this? Procedures and methods. |
-| `docs/plans/` | What are we going to build or rebuild, and how? |
-| `docs/reports/` | What did we do and check, and what came of it? |
-| `docs/research/` | How do others solve this, and what fits us? |
-| `docs/attic/` | Side material worth keeping but not maintained. |
-| `docs/assets/` | Images, mockups, data and scripts that documents use. |
+| `spec/` | How does it work now, and why this way? Only what is in force in the main branch. |
+| `guides/` | How do I do this? Procedures and methods. |
+| `plans/` | What are we going to build or rebuild, and how? |
+| `reports/` | What did we do and check, and what came of it? |
+| `research/` | How do others solve this, and what fits us? |
+| `attic/` | Side material worth keeping but not maintained. |
+| `assets/` | Images, mockups, data and scripts that documents use. |
 
 Main rules:
 
@@ -45,16 +45,23 @@ It does not check the meaning of prose. That stays with people and agents.
 ## Documents
 
 - [Rules](docs/spec/rules.md): the full rules with the reasons behind each.
-- [Linter plan](docs/plans/linter.md): what it reads, checks, settings, hooks, tests and order of work.
+- [Linter](docs/spec/linter.md): what `warden.py` reads, its checks, baseline, settings, plugins and hooks.
+- [Linter plan](docs/plans/linter.md): what is left to build.
+- [Report on the linter core](docs/reports/2026-12-21-linter-core.md): tests and the first run on a real project.
 - [Approaches considered](docs/research/approaches.md): measurements in two projects, OpenSpec, ADR, Diátaxis, status fields, hook frameworks, and why each was taken or not.
 
-## Using it now
+## Using it
 
-Until the linter exists:
+Python 3.9 or later and git; nothing to install.
 
-1. Copy the [index template](templates/docs/README.md) to `docs/README.md` in your project.
-2. Add the [agent snippet](templates/AGENTS-snippet.md) to `AGENTS.md` and `CLAUDE.md`.
-3. For an existing project, follow [adopting the rules](docs/spec/rules.md#11-adopting-the-rules-in-an-existing-project).
+1. Copy `warden.py` into your project as `tools/docs-warden/warden.py`.
+2. Copy the [index template](templates/docs/README.md) to `docs/README.md` and add the [agent snippet](templates/AGENTS-snippet.md) to `AGENTS.md` and `CLAUDE.md`.
+3. Add `docs-warden.json` at the repository root if the defaults do not fit; every setting is listed in [the linter spec](docs/spec/linter.md#settings).
+4. See what is there: `python3 tools/docs-warden/warden.py --report`.
+5. In an existing project, record the old violations once: `python3 tools/docs-warden/warden.py --accept-baseline --adopting`, and commit with `DOCS_WARDEN_ADOPTING=1`. Then follow [adopting the rules](docs/spec/rules.md#11-adopting-the-rules-in-an-existing-project).
+6. Install the hook: `python3 tools/docs-warden/warden.py install-hooks`. Existing hooks, including Git LFS, keep working.
+
+Tests: `python3 -m unittest discover -s tests`.
 
 ## License
 

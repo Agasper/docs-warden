@@ -1,18 +1,25 @@
 # Documentation of docs-warden
 
-This repository follows its own rules.
+This repository follows its own rules, and `warden.py` checks it on every commit.
 
 ## spec
 
 | Document | Answers |
 |---|---|
 | [rules.md](spec/rules.md) | How documentation is kept: genres and folders, rules for the spec, plans, reports and research, forms the machine checks |
+| [linter.md](spec/linter.md) | How `warden.py` works: what it reads, its checks, baseline, supported Markdown, settings, plugins and hooks |
 
 ## plans
 
 | Document | Answers |
 |---|---|
-| [linter.md](plans/linter.md) | How the linter, hooks and setup commands will work, and in what order they are built |
+| [linter.md](plans/linter.md) | What is left to build: renaming documents, moving line numbers, setting up and updating projects, adopters |
+
+## reports
+
+| Document | Answers |
+|---|---|
+| [2026-12-21-linter-core.md](reports/2026-12-21-linter-core.md) | What the linter core contains, how it was tested, what its first run on a real project found |
 
 ## research
 

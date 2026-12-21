@@ -1,0 +1,6 @@
+{
+  "assetFolders": [],
+  "exclude": ["templates/**", "tests/**"],
+  "pluginsDir": "plugins",
+  "baseline": "baseline.json"
+}
