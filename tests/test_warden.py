@@ -96,6 +96,14 @@ class Repo:
     def exists(self, rel):
         return os.path.lexists(os.path.join(self.path, rel))
 
+    def read(self, rel):
+        with open(os.path.join(self.path, rel), encoding="utf-8", newline="") as fh:
+            return fh.read()
+
+    def rename_args(self, mapping, *options):
+        self.write({".git/map.json": json.dumps(mapping)})
+        return ("rename-map", os.path.join(self.path, ".git/map.json"), *options)
+
 
 class WardenTest(unittest.TestCase):
     def assertPasses(self, repo, *args, **kwargs):
@@ -548,6 +556,165 @@ class BaselineTests(WardenTest):
         self.assertPasses(repo)
         repo.write({"src/Bad.cs": None})
         self.assertFails(repo, "baseline entry no longer matches: [architecture]")
+
+
+class RenameMapTests(WardenTest):
+    old = "docs/spec/map.md"
+    new = "docs/guides/world/map.md"
+
+    def test_links_in_both_directions(self):
+        repo = Repo(self, {
+            self.old: '\ufeff# Map\r\n[Spec](README.md "title") ![pin](../assets/pin.png)\r\n'
+                      '[here](#map) [root](/docs/spec/README.md)\r\n',
+            "docs/assets/pin.png": "image",
+            "AGENTS.md": "[map](docs/spec/map.md?view=1#map) `./docs/spec/map.md#map`\n"
+                         "`src/World.cs:3 → Rebuild` [web](https://example.org/docs/spec/map.md)\n",
+        })
+        self.assertPasses(repo, *repo.rename_args({self.old: self.new, "src/World.cs": "game/World.cs"}))
+        self.assertFalse(repo.exists(self.old))
+        self.assertEqual(repo.git("ls-files", self.new).stdout, self.new + "\n")
+        self.assertIn("[Map](../guides/world/map.md)", repo.read("docs/spec/README.md"))
+        self.assertEqual(repo.read(self.new),
+                         '\ufeff# Map\r\n[Spec](../../spec/README.md "title") ![pin](../../assets/pin.png)\r\n'
+                         '[here](#map) [root](/docs/spec/README.md)\r\n')
+        self.assertEqual(repo.read("AGENTS.md"),
+                         "[map](docs/guides/world/map.md?view=1#map) `./docs/guides/world/map.md#map`\n"
+                         "`game/World.cs:3 → Rebuild` [web](https://example.org/docs/spec/map.md)\n")
+        self.assertPasses(repo)
+
+    def test_markdown_target_positions(self):
+        repo = Repo(self, {"outside.md": (
+            '[docs/spec/map.md](docs/spec/map.md "docs/spec/map.md")\n'
+            '[id]: <docs/spec/map.md> "title"\n'
+            '[![icon](docs/spec/map.md)\nlabel](docs/spec/map.md) [id]\n'
+            '<a href="docs/spec/map.md">map</a>\n'
+            '<!-- [hidden](docs/spec/map.md) --> `[example](docs/spec/map.md)`\n'
+            '~~~\n[example](docs/spec/map.md)\n~~~\n')})
+        self.assertPasses(repo, *repo.rename_args({self.old: "docs/spec/new map.md"}))
+        self.assertEqual(repo.read("outside.md"), (
+            '[docs/spec/map.md](docs/spec/new%20map.md "docs/spec/map.md")\n'
+            '[id]: <docs/spec/new%20map.md> "title"\n'
+            '[![icon](docs/spec/new%20map.md)\nlabel](docs/spec/new%20map.md) [id]\n'
+            '<a href="docs/spec/new%20map.md">map</a>\n'
+            '<!-- [hidden](docs/spec/map.md) --> `[example](docs/spec/map.md)`\n'
+            '~~~\n[example](docs/spec/map.md)\n~~~\n'))
+        self.assertPasses(repo)
+
+    def test_anchor_override_and_code_references(self):
+        repo = Repo(self, {
+            "src/World.cs": "// ../docs/spec/map.md#regions, § 2.4 and /docs/spec/map.md §3\n"
+                            "// docs/spec/map.md.meta https://example.org/docs/spec/map.md\n",
+            "config.json": '["docs/spec/map.md#regions"]',
+            "script.sh": "# docs/spec/map.md#map.\n",
+            self.old: "# Map\n[Regions](#regions) `docs/spec/map.md#regions`\n",
+            "docs/README.md": "# Docs\n[Spec](spec/README.md) [Regions](spec/map.md#regions)\n",
+        })
+        mapping = {self.old: self.new, "anchors": {self.old + "#regions": "docs/spec/README.md#spec"}}
+        self.assertPasses(repo, *repo.rename_args(mapping))
+        self.assertEqual(repo.read("src/World.cs"),
+                         "// ../docs/spec/README.md#spec, § 2.4 and /docs/guides/world/map.md §3\n"
+                         "// docs/spec/map.md.meta https://example.org/docs/spec/map.md\n")
+        self.assertEqual(repo.read("config.json"), '["docs/spec/README.md#spec"]')
+        self.assertEqual(repo.read("script.sh"), "# docs/guides/world/map.md#map.\n")
+        self.assertIn("[Regions](../../spec/README.md#spec) `docs/spec/README.md#spec`", repo.read(self.new))
+        self.assertIn("[Regions](spec/README.md#spec)", repo.read("docs/README.md"))
+
+    def test_anchors_without_file_moves(self):
+        repo = Repo(self, {"outside.md": "[Regions](docs/spec/map.md#REGIONS)\n",
+                           "src/link.cs": "// docs/spec/map.md#regions.\n"})
+        args = repo.rename_args({"anchors": {self.old + "#regions": "docs/spec/README.md#spec"}})
+        self.assertPasses(repo, *args)
+        self.assertEqual(repo.read("outside.md"), "[Regions](docs/spec/README.md#spec)\n")
+        self.assertEqual(repo.read("src/link.cs"), "// docs/spec/README.md#spec.\n")
+        self.assertPasses(repo)
+
+    def test_baseline_files_relative_and_embedded_keys(self):
+        repo = Repo(self, {
+            self.old: "# Map\n[missing](gone.md) [missing](gone.md)\n",
+            "src/World.cs": "// docs/spec/map.md#map §2\n",
+        }, settings={"baseline": "debt.json"})
+        self.assertPasses(repo, "--accept-baseline", "--adopting")
+        baseline = json.loads(repo.read("debt.json"))
+        baseline["entries"].append({"check": "custom", "file": self.old,
+                                    "key": "src=docs/spec/map.md | docs/spec/map.md.meta"})
+        repo.write({"debt.json": json.dumps(baseline)})
+        self.assertPasses(repo, *repo.rename_args({self.old: self.new}))
+        entries = json.loads(repo.read("debt.json"))["entries"]
+        self.assertIn({"check": "links", "file": self.new, "key": "../../spec/gone.md", "count": 2}, entries)
+        self.assertIn({"check": "custom", "file": self.new,
+                       "key": "src=docs/guides/world/map.md | docs/spec/map.md.meta", "count": 1}, entries)
+        self.assertPasses(repo)
+
+    def test_symlink_targets_and_moved_symlink(self):
+        repo = Repo(self, {"links/map": Link("../docs/spec/map.md"), "alias": Link(self.old)})
+        repo.write({"absolute": Link(os.path.join(repo.path, self.old))})
+        self.assertPasses(repo, *repo.rename_args({self.old: self.new, "alias": "nested/alias"}))
+        self.assertEqual(os.readlink(os.path.join(repo.path, "links/map")), "../" + self.new)
+        self.assertEqual(os.readlink(os.path.join(repo.path, "nested/alias")), "../" + self.new)
+        self.assertEqual(os.readlink(os.path.join(repo.path, "absolute")), os.path.join(repo.path, self.new))
+        self.assertPasses(repo)
+
+    def test_links_through_a_directory_symlink(self):
+        repo = Repo(self, {"README.md": "# Project\n", "alias": Link("docs/spec"), "shortcut": Link("alias/map.md"),
+                           "outside.md": "[Map](alias/map.md) [Index](alias/../README.md)\n"})
+        self.assertPasses(repo, *repo.rename_args({self.old: self.new, "outside.md": "sub/index.md"}))
+        self.assertEqual(repo.read("sub/index.md"), "[Map](../docs/guides/world/map.md) [Index](../docs/README.md)\n")
+        self.assertEqual(os.readlink(os.path.join(repo.path, "shortcut")), self.new)
+        self.assertPasses(repo)
+
+    def test_generated_excluded_and_attic_are_left_alone(self):
+        files = {"src/Generated/Map.cs": "// docs/spec/map.md\n",
+                 "Generated/index.md": "[Map](../docs/spec/map.md)\n",
+                 "docs/attic/old.md": "[Map](../spec/map.md)\n",
+                 "src/other.cs": "// docs/spec/map.md\n"}
+        repo = Repo(self, files, settings={"exclude": ["src/other.cs"]})
+        out = self.assertPasses(repo, *repo.rename_args({self.old: self.new, "src": "app"}))
+        for path, content in files.items():
+            self.assertEqual(repo.read(path), content)
+        self.assertIn("regenerate", out)
+        self.assertIn("src/Generated/Map.cs", out)
+        self.assertIn("Generated/index.md", out)
+        self.assertNotIn("other.cs", out)
+        self.assertNotIn("attic", out)
+
+    def test_custom_generated_patterns(self):
+        repo = Repo(self, {"auto.cs": "// docs/spec/map.md\n"}, settings={"generatedPatterns": ["auto.*"]})
+        out = self.assertPasses(repo, *repo.rename_args({self.old: self.new}))
+        self.assertIn("auto.cs", out)
+        self.assertEqual(repo.read("auto.cs"), "// docs/spec/map.md\n")
+
+    def test_folder_move_and_expanded_json(self):
+        repo = Repo(self, {"docs/README.md": "# Docs\n[Spec](spec/) `docs/spec/`\n"})
+        repo.write({"docs/spec/pics/new.png": "image"})
+        args = repo.rename_args({"docs/spec/": "docs/guides/"}, "--print-map")
+        proc = subprocess.run([sys.executable, WARDEN, *args], cwd=repo.path, env=repo.env,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {
+            "docs/spec/" + name: "docs/guides/" + name for name in ("README.md", "map.md", "pics/new.png")})
+        self.assertEqual(repo.read("docs/README.md"), "# Docs\n[Spec](guides/) `docs/guides/`\n")
+        self.assertEqual(repo.read("docs/guides/pics/new.png"), "image")
+        self.assertFalse(repo.exists("docs/spec"))
+        self.assertEqual(repo.git("ls-files", "docs/guides/pics").stdout, "")
+        self.assertPasses(repo)
+
+    def test_dry_run_changes_neither_index_nor_working_tree(self):
+        repo = Repo(self, {"alias": Link(self.old)})
+        args = repo.rename_args({self.old: self.new}, "--dry-run")
+        out = self.assertPasses(repo, *args)
+        for path in (self.old, self.new, "docs/spec/README.md", "alias"):
+            self.assertIn(path, out)
+        self.assertEqual(repo.git("status", "--porcelain").stdout, "")
+        self.assertFalse(repo.exists("docs/guides"))
+
+    def test_invalid_moves_fail_before_any_writes(self):
+        repo = Repo(self, {"alias": Link("docs")})
+        for bad in ("../escape", "/absolute", ".git/config", "alias/new.md", "docs/README.md", self.new):
+            with self.subTest(bad=bad):
+                args = repo.rename_args({self.old: self.new, "src/World.cs": bad})
+                self.assertFails(repo, "rename-map", args=args, code=2)
+                self.assertEqual(repo.git("status", "--porcelain").stdout, "")
+                self.assertFalse(repo.exists("docs/guides"))
 
 
 class RobustnessTests(WardenTest):

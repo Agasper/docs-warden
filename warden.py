@@ -17,6 +17,7 @@ later and git 2.24 or later, nothing else.
                                        record all current violations (only while adopting)
     warden.py generate                 rewrite generated blocks from their sources
     warden.py assets [--delete]        list unused assets, or remove them
+    warden.py rename-map <map.json>    move files and update references in the working tree
     warden.py install-hooks            install the pre-commit and pre-merge-commit shims
 
 Plugins are Python code from the checked repository and run with your rights. Run
@@ -45,9 +46,9 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 MIN_GIT = (2, 24)
 SETTINGS_FILE = "docs-warden.json"
 HOOK_MARK = "# docs-warden shim"
@@ -80,6 +81,7 @@ DEFAULTS = {
     "assetOwners": {},
     "codeRoots": [],
     "exclude": [],
+    "generatedPatterns": ["**/Generated/**"],
     "externalRepos": [],
     "resolveBareNames": False,
     "sectionRefs": False,
@@ -559,6 +561,7 @@ class Ref:
     line: int
     target: str
     kind: str  # link, image, html, reference (a use of a definition), definition
+    target_pos: tuple = None  # line and column of the literal target, absent for reference uses
 
 
 @dataclass
@@ -625,8 +628,9 @@ class MdDoc:
                     continue
             visible, spans, comments, in_comment = scan_inline(raw, in_comment)
             self._visible.append(visible)
-            for _start, _end, content in spans:
-                self.code.append((number, content))
+            for start, end, content in spans:
+                ticks = (end - start - len(content)) // 2
+                self.code.append((number, start + ticks, content))
             for start, end in comments:
                 marker = MARKER.match(raw[start:end])
                 if marker:
@@ -637,7 +641,8 @@ class MdDoc:
                     if attr.group(1).lower() in ("name", "id"):
                         self.anchors.add(value.lower())
                     else:
-                        self.refs.append(Ref(number, value, "html"))
+                        col = tag.start() + attr.start(2 if attr.group(2) is not None else 3)
+                        self.refs.append(Ref(number, value, "html", (number, col)))
             quote = BLOCKQUOTE.match(visible)
             cut = quote.end() if quote else 0
             heading = ATX.match(visible[cut:])
@@ -660,7 +665,7 @@ class MdDoc:
                 key = label_key(definition.group(1))
                 target = definition.group(2)
                 self.definitions.setdefault(key, target)
-                self.refs.append(Ref(number, target, "definition"))
+                self.refs.append(Ref(number, target, "definition", (number, definition.start(2))))
 
     def _blocks(self):
         """Paragraph-like runs of visible lines: (first line number, text)."""
@@ -674,6 +679,8 @@ class MdDoc:
                     yield number, visible
                 continue
             if REFDEF.match(visible):
+                if block:
+                    block.append("")  # keep line numbers in sync with the source
                 continue
             if first is None:
                 first = number
@@ -685,20 +692,22 @@ class MdDoc:
         for first, block in self._blocks():
             used = list(block)
 
-            def add_inline(source, base_line, top):
+            def add_inline(source, offset):
                 for match in LINK.finditer(source):
                     if match.start() > 0 and source[match.start() - 1] == "\\":
                         continue
-                    line = base_line + source.count("\n", 0, match.start())
+                    line = first + block.count("\n", 0, offset + match.start())
                     kind = "image" if match.group(1) else "link"
-                    self.refs.append(Ref(line, match.group(3), kind))
-                    add_inline(match.group(2), line, False)
-                    if top:
+                    start = offset + match.start(3)
+                    pos = (first + block.count("\n", 0, start), start - block.rfind("\n", 0, start) - 1)
+                    self.refs.append(Ref(line, match.group(3), kind, pos))
+                    add_inline(match.group(2), offset + match.start(2))
+                    if not offset:
                         for k in range(match.start(), match.end()):
                             if used[k] != "\n":
                                 used[k] = " "
 
-            add_inline(block, first, True)
+            add_inline(block, 0)
             rest = "".join(used)
             for match in FULL_REF.finditer(rest):
                 label = match.group(3) or match.group(2)
@@ -775,6 +784,8 @@ class Settings:
         self.code_roots = [repo_path(r, "codeRoots") for r in string_list(merged["codeRoots"], "codeRoots")]
         self.exclude = string_list(merged["exclude"], "exclude")
         self.exclude_rx = [glob_to_regex(g) for g in self.exclude]
+        generated = string_list(merged["generatedPatterns"], "generatedPatterns")
+        self.generated_rx = [glob_to_regex(g) for g in generated]
         self.external_repos = set(string_list(merged["externalRepos"], "externalRepos"))
         for key in ("resolveBareNames", "sectionRefs"):
             if not isinstance(merged[key], bool):
@@ -1162,13 +1173,16 @@ class Warden:
         pattern = re.escape(self.cfg.docs) + r"/[^[:space:]]*\.md"
         return self.snap.grep(["-E", "-e", pattern], pathspecs)
 
-    def check_code_to_docs(self) -> None:
+    def code_ref_pattern(self):
         docs = re.escape(self.cfg.docs)
         stop = r"\s\"'`()<>\[\]{},;|*"
-        finder = re.compile(
+        return re.compile(
             rf"(?<![\w./-])(?:\.\./|/)*({docs}/(?:[^{stop}/]+/)*[^{stop}/]+\.md)(?![\w-]|\.\w)"
             rf"(#[^{stop}]*)?(?:\s*,?\s*§\s*(\d+(?:\.\d+)*))?"
         )
+
+    def check_code_to_docs(self) -> None:
+        finder = self.code_ref_pattern()
         hits = self._code_hits.result() if self._code_hits else self.code_ref_hits()
         for file, line, content in hits:
             for match in finder.finditer(content):
@@ -1204,7 +1218,7 @@ class Warden:
         for path in self.md_files():
             if not self.code_contracts(path):
                 continue
-            for line, content in self.doc(path).code:
+            for line, _col, content in self.doc(path).code:
                 content = content.strip()
                 if content.startswith("./"):
                     content = content[2:]
@@ -1807,6 +1821,311 @@ def write_atomic(root: str, path: str, data: bytes) -> None:
         raise
 
 
+# -------------------------------------------------------------------- rename map
+
+
+def map_path(value) -> str:
+    if isinstance(value, str):
+        path = value.rstrip("/")
+        if ("\0" not in path and "\\" not in path and not re.match(r"^[A-Za-z]:", path)
+                and all(part.lower() not in ("", ".", "..", ".git") for part in path.split("/"))):
+            return path
+    raise WardenError(f"rename-map: expected a path inside the repository, got {value!r}")
+
+
+def map_anchor(value) -> tuple:
+    if isinstance(value, str):
+        path, _, name = value.partition("#")
+        if path.endswith(".md") and name and "#" not in name:
+            return map_path(path), name
+    raise WardenError(f"rename-map: expected path.md#anchor, got {value!r}")
+
+
+class RenameMap:
+    """Plan all moves and edits against the original working tree before changing it."""
+
+    def __init__(self, warden: Warden, filename: str):
+        self.warden = warden
+        self.snap = warden.snap
+        self.root = warden.root
+        self.generated = set()
+        self.moves = {}
+        self.paths = {}  # includes directories for links to a folder
+        self.anchors = {}
+        self.edits = {}
+        self.keys = {}  # literal targets used as baseline keys, relative to their original file
+        self.tracked = {text(p) for p in run_git(self.root, ["ls-files", "-z"]).split(b"\0") if p}
+        if run_git(self.root, ["ls-files", "--unmerged", "-z"]):
+            raise WardenError("rename-map: resolve merge conflicts first")
+        if not os.path.exists(filename):
+            filename = os.path.join(self.root, filename)
+        self.map_file = self.snap.inside(os.path.realpath(filename))
+        try:
+            with open(filename, encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except (ValueError, OSError) as exc:
+            raise WardenError(f"cannot read rename map {filename}: {exc}")
+        if not isinstance(data, dict) or not isinstance(data.get("anchors", {}), dict):
+            raise WardenError("rename-map: the map and its anchors must be JSON objects")
+        for old, new in data.pop("anchors", {}).items():
+            path, anchor = map_anchor(old)
+            self.anchors[path, anchor.lower()] = map_anchor(new)
+        rules = {map_path(old): map_path(new) for old, new in data.items()}
+        for old in rules:
+            if old not in self.snap.entries and old not in self.snap.dirs:
+                raise WardenError(f"rename-map: source does not exist: {old}")
+        for path, mode in sorted(self.snap.entries.items()):
+            if self.skip(path):
+                continue
+            prefix = path
+            while prefix and prefix not in rules:
+                prefix = posixpath.dirname(prefix)
+            if not prefix:
+                continue
+            dest = rules[prefix] + path[len(prefix):]
+            if path == dest or self.is_generated(path):
+                continue
+            if mode == GITLINK:
+                raise WardenError(f"rename-map: cannot move submodule {path}")
+            self.moves[path] = dest
+            self.paths[path] = dest
+            while path != prefix:
+                path, dest = posixpath.dirname(path), posixpath.dirname(dest)
+                self.paths[path] = dest
+        self.validate_moves()
+
+    def skip(self, path: str) -> bool:
+        return self.warden.excluded(path) or self.warden.in_attic(path)
+
+    def is_generated(self, path: str) -> bool:
+        if any(rx.match(path) for rx in self.warden.cfg.generated_rx):
+            self.generated.add(path)
+            return True
+        return False
+
+    def validate_moves(self) -> None:
+        destinations = set(self.moves.values())
+        if len(destinations) != len(self.moves):
+            raise WardenError("rename-map: multiple sources have the same destination")
+        for old, new in self.moves.items():
+            if new in self.tracked or os.path.lexists(os.path.join(self.root, new)):
+                raise WardenError(f"rename-map: destination already exists: {new}")
+            self.validate_parents(old, destinations)
+            self.validate_parents(new, destinations)
+
+    def validate_parents(self, name: str, destinations=()) -> None:
+        parent = posixpath.dirname(name)
+        while parent:
+            full = os.path.join(self.root, parent)
+            if (parent in destinations or parent in self.tracked or os.path.islink(full)
+                    or (os.path.lexists(full) and not os.path.isdir(full))):
+                raise WardenError(f"rename-map: unsafe parent {parent} for {name}")
+            parent = posixpath.dirname(parent)
+
+    def target(self, path: str, fragment: str) -> tuple:
+        if fragment:
+            moved = self.anchors.get((path, unquote(fragment[1:]).lower()))
+            if moved:
+                return moved[0], "#" + moved[1]
+        return self.paths.get(path, path), fragment
+
+    def local_path(self, base: str, path: str) -> str:
+        joined = posixpath.join(base, path) if not path.startswith("/") else path.lstrip("/")
+        # Follow directory links before interpreting "..", but keep a reference
+        # to a symlink itself. Its own target is updated separately.
+        parent, name = posixpath.split(joined.rstrip("/"))
+        resolved = self.snap.follow(parent)
+        return posixpath.normpath(posixpath.join(parent if resolved is None else resolved, name))
+
+    def link(self, source: str, shown: str) -> str:
+        target = unescape_target(shown)
+        if not target or EXTERNAL.match(target):
+            return shown
+        url, hash_mark, anchor = target.partition("#")
+        raw, question, query = url.partition("?")
+        path = unquote(raw)
+        base = posixpath.dirname(source)
+        absolute = path.startswith("/")
+        old = self.local_path(base, path) if path else source
+        new, fragment = self.target(old, hash_mark + anchor)
+        new_source = self.paths.get(source, source)
+        new_base = posixpath.dirname(new_source)
+        if new == old and fragment == hash_mark + anchor and (not path or absolute or base == new_base):
+            return shown
+        if not path and new == new_source:
+            relative = ""
+        elif absolute:
+            relative = "/" + new
+        else:
+            relative = posixpath.relpath(new, new_base or ".")
+        if path.endswith("/") and not relative.endswith("/"):
+            relative += "/"
+        if relative == path and fragment == hash_mark + anchor:
+            return shown
+        encoded = quote(relative, safe="/-._~")
+        result = encoded + question + query + fragment
+        return "<" + result + ">" if shown.startswith("<") else result
+
+    def inline(self, content: str) -> str:
+        value = content.strip()
+        prefix = "./" if value.startswith("./") else ""
+        name = value[len(prefix):]
+        match = LINE_REF.match(name)
+        if match:
+            path = match.group("path")
+            replacement = self.paths.get(path, path) + name[len(path):]
+        elif ROOT_PATH.match(name):
+            path, mark, anchor = name.partition("#")
+            bare = path.rstrip("/")
+            new, fragment = self.target(bare, mark + anchor)
+            replacement = new + path[len(bare):] + fragment
+        else:
+            return content
+        return content.replace(value, prefix + replacement, 1)
+
+    def markdown(self, path: str, source: str) -> str:
+        bom = "\ufeff" if source.startswith("\ufeff") else ""
+        lines = source[len(bom):].split("\n")
+        doc = MdDoc(path, source[len(bom):])
+        edits = []
+        for ref in doc.refs:
+            if ref.target_pos:
+                edits.append((*ref.target_pos, ref.target, self.link(path, ref.target)))
+        for number, col, content in doc.code:
+            edits.append((number, col, content, self.inline(content)))
+        for number, col, old, new in sorted(edits, reverse=True):
+            if old == new:
+                continue
+            line = lines[number - 1]
+            if line[col:col + len(old)] != old:
+                raise WardenError(f"rename-map: ambiguous target at {path}:{number}")
+            lines[number - 1] = line[:col] + new + line[col + len(old):]
+            self.keys[path, old.strip().removeprefix("./")] = new.strip().removeprefix("./")
+            self.keys[path, old] = new
+        return bom + "\n".join(lines)
+
+    def code(self, file: str, match) -> str:
+        path = match.group(1)
+        fragment = (match.group(2) or "").rstrip(".:")
+        new, anchor = self.target(path, fragment)
+        start = match.start(1) - match.start()
+        value = match.group()
+        changed = value[:start] + new + anchor + value[start + len(path) + len(fragment):]
+        if changed != value:
+            self.keys[file, value.lstrip("./")] = changed.lstrip("./")
+        return changed
+
+    def symlink(self, path: str) -> str:
+        raw = text(self.snap.read_bytes(path))
+        if raw.startswith("/"):
+            target = self.snap.inside(raw)
+            if target is None:
+                # Git may have resolved a symbolic link above the repository root.
+                target = self.snap.inside(os.path.realpath(raw))
+            if target is None:
+                return raw
+            new = self.paths.get(posixpath.normpath(target))
+            if not new:
+                return raw
+            return raw[:-len(target)] + new if raw.endswith("/" + target) else os.path.join(self.root, new)
+        base = posixpath.dirname(path)
+        target = self.local_path(base, raw)
+        new_base = posixpath.dirname(self.paths.get(path, path))
+        if base == new_base and target not in self.paths:
+            return raw
+        return posixpath.relpath(self.paths.get(target, target), new_base or ".")
+
+    def baseline(self, path: str) -> None:
+        counts = baseline_counts(self.snap.read_text(path), path)
+        updated = Counter()
+        replacements = dict(self.paths)
+        for (file, anchor), (new, name) in self.anchors.items():
+            replacements[file + "#" + anchor] = new + "#" + name
+        names = "|".join(re.escape(p) for p in sorted(replacements, key=len, reverse=True))
+        embedded = re.compile(r"(?<![\w./-])(?:" + names + r")(?![\w/-]|\.\w)")
+        for (check, file, key), count in counts.items():
+            new_key = self.keys.get((file, key))
+            if new_key is None:
+                new_key = embedded.sub(lambda m: replacements[m.group()], key) if names else key
+            updated[check, self.paths.get(file, file), new_key] += count
+        if updated != counts:
+            self.edits[path] = baseline_text(updated).encode("utf-8")
+
+    def plan_edits(self) -> None:
+        baseline = self.warden.cfg.baseline
+        finder = self.warden.code_ref_pattern()
+        code_files = {file for file, _, _ in self.warden.code_ref_hits()}
+        for path in sorted(set(self.warden.md_files()) | code_files):
+            if self.skip(path) or path in (baseline, self.map_file) or not self.snap.is_file(path):
+                continue
+            source = text(self.snap.read_bytes(path))
+            if path.endswith(".md"):
+                changed = self.markdown(path, source)
+            else:
+                changed = "\n".join(finder.sub(lambda m: self.code(path, m), line) for line in source.split("\n"))
+            if changed != source and not self.is_generated(path):
+                self.edits[path] = changed.encode("utf-8", "surrogateescape")
+        for path, mode in self.snap.entries.items():
+            if mode == SYMLINK and not self.skip(path):
+                new = self.symlink(path)
+                if new != text(self.snap.read_bytes(path)) and not self.is_generated(path):
+                    self.edits[path] = os.fsencode(new)
+        if self.snap.is_file(baseline) and not self.skip(baseline) and not self.is_generated(baseline):
+            self.baseline(baseline)
+        for path in self.edits:
+            self.validate_parents(path)
+
+    def apply(self, dry_run: bool, stream) -> None:
+        for old, new in self.moves.items():
+            print(f"move {old} -> {new}", file=stream)
+            if dry_run:
+                continue
+            dest = os.path.join(self.root, new)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.lexists(dest):
+                raise WardenError(f"rename-map: destination already exists: {new}")
+            if old in self.tracked:
+                run_git(self.root, ["--literal-pathspecs", "mv", "--", old, new])
+            else:
+                os.rename(os.path.join(self.root, old), dest)
+        if not dry_run:
+            for folder in sorted(self.paths.keys() - self.moves.keys(), reverse=True):
+                try:
+                    os.rmdir(os.path.join(self.root, folder))
+                except OSError:
+                    pass  # ignored or excluded files can still be there
+        for path, data in sorted(self.edits.items()):
+            new = self.paths.get(path, path)
+            print(f"update {new}", file=stream)
+            if dry_run:
+                continue
+            if self.snap.entries[path] == SYMLINK:
+                full = os.path.join(self.root, new)
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(full)) as temp:
+                    link = os.path.join(temp, "link")
+                    os.symlink(os.fsdecode(data), link)
+                    os.replace(link, full)
+            else:
+                write_atomic(self.root, new, data)
+        for path in sorted(self.generated):
+            print(f"generated file unchanged, regenerate: {path}", file=stream)
+
+
+def command_rename_map(args, root: str) -> int:
+    warden = Warden(root, False, args.config, plugins=False)
+    try:
+        plan = RenameMap(warden, args.map_file)
+        plan.plan_edits()
+        plan.apply(args.dry_run, sys.stderr if args.print_map else sys.stdout)
+        if args.print_map:
+            print(json.dumps(plan.moves, indent=2, sort_keys=True))
+        return 0
+    except OSError as exc:
+        raise WardenError(f"rename-map: {exc}")
+    finally:
+        warden.close()
+
+
 # ------------------------------------------------------------------------ output
 
 
@@ -2031,7 +2350,10 @@ def main(argv=None) -> int:
         description="docs-warden: checks that documentation stays findable and true to the code.",
     )
     parser.add_argument("command", nargs="?", default="check",
-                        choices=["check", "generate", "assets", "install-hooks"])
+                        choices=["check", "generate", "assets", "rename-map", "install-hooks"])
+    parser.add_argument("map_file", nargs="?", help="with rename-map: JSON file of old and new paths")
+    parser.add_argument("--dry-run", action="store_true", help="with rename-map: only show planned changes")
+    parser.add_argument("--print-map", action="store_true", help="with rename-map: print file pairs as JSON")
     parser.add_argument("--staged", action="store_true", help="check the staged version (for the hook)")
     parser.add_argument("--quiet", action="store_true", help="print nothing when there are no errors")
     parser.add_argument("--report", action="store_true", help="print every violation of every check")
@@ -2042,13 +2364,19 @@ def main(argv=None) -> int:
     parser.add_argument("--root", help="repository to check (default: the one containing the current directory)")
     parser.add_argument("--config", help=f"settings file to use instead of {SETTINGS_FILE}")
     parser.add_argument("--version", action="version", version=f"docs-warden {VERSION}")
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
+    if args.command == "rename-map":
+        if not args.map_file or args.staged:
+            parser.error("rename-map needs a map file and works only on the working tree")
+    elif args.map_file or args.dry_run or args.print_map:
+        parser.error("map_file, --dry-run and --print-map require rename-map")
     try:
         root = find_root(args.root or os.getcwd())
         commands = {
             "check": command_check,
             "generate": command_generate,
             "assets": command_assets,
+            "rename-map": command_rename_map,
             "install-hooks": command_install_hooks,
         }
         return commands[args.command](args, root)

@@ -52,6 +52,7 @@ The asset search looks for file extensions and folder names, not for every asset
 | `warden.py --accept-baseline --adopting` | allowed to add violations; only while a project adopts the rules |
 | `warden.py generate` | rewrite every generated block from its generator, keeping the byte order mark and line endings of the file |
 | `warden.py assets` | list unused assets; with `--delete`, remove them: tracked files with `git --literal-pathspecs rm`, untracked ones from disk |
+| `warden.py rename-map <map.json>` | move files in the working tree and update references, symbolic links and baseline entries |
 | `warden.py install-hooks` | install the hook shims |
 
 Options:
@@ -59,6 +60,31 @@ Options:
 - `--no-plugins` skips the project plugins.
 
 Exit code 2 means the setup or the environment is broken: bad settings or baseline, a failing plugin, a merge conflict, a git failure, or an internal error, which also prints a trace.
+
+### Moving files with rename-map
+
+Moving a document can break links in both directions. The command resolves each reference in the original tree and writes it relative to the final location of the referring document. This also covers a link from a moved document to a file that stays in place.
+
+The map is a JSON object. Write paths from the repository root with `/` separators. For example, this map moves a file and an image folder. It also redirects references to one section that the author has split out into a guide.
+
+```json
+{
+  "docs/map.md": "docs/spec/map.md",
+  "images/maps": "docs/assets/maps",
+  "anchors": {
+    "docs/map.md#editing": "docs/guides/editor.md#edit-a-map"
+  }
+}
+```
+
+- **Preview.** `--dry-run` lists moves, edits and files to regenerate without writing to disk or changing the index. `--print-map` writes the expanded JSON object of old and new file paths to stdout and sends messages to stderr. Combine the two for a preview. On its own, `--print-map` applies the changes.
+- **Moves.** A folder rule covers its files and subfolders. The most specific source wins. The command checks for missing sources, conflicting destinations and paths through symbolic link parents before moving files. It creates parent folders, runs `git mv` for tracked files and moves untracked files without staging them. Content edits stay in the working tree. Review and stage them together with the moves.
+- **References.** The command updates the [supported Markdown links and images](#supported-markdown), including reference definitions and HTML attributes, and repository paths in inline code, including line references. A leading `/` on a Markdown destination still means the repository root. In code, configuration and scripts it uses the [code-to-docs](#code-to-docs) search and keeps section numbers and path prefixes.
+- **Sections.** An optional `anchors` entry takes precedence over a file move. Its value names the final file and heading. It also applies to a local fragment such as `#editing`. The author moves the section text and edits the headings.
+- **Symbolic links.** The target is recalculated when either end moves. Relative links stay relative and absolute links stay absolute.
+- **Exceptions.** Files ignored by git, files in the attic and files matching `exclude` stay in place. The command leaves affected files matching `generatedPatterns` untouched and lists them for regeneration. It skips the input map when rewriting references and loads no plugins.
+
+Keep the input map outside the files checked by the linter. It contains old references by design. After the move, regenerate the listed files and run `warden.py`.
 
 ## Checks
 
@@ -190,7 +216,7 @@ A Markdown link to a file that git ignores is allowed only in documents of the g
 - **Stale entries.** An entry whose count exceeds the violations still found is an error too, until `--accept-baseline` removes it. Plugin checks count as known even when they find nothing, so their stale entries are reported as well.
 - **Growth.** With `--staged`, the baseline being committed is compared with the one in `HEAD`, and during a merge with the larger of `HEAD` and `MERGE_HEAD`. Any entry that grew is an error unless the commit runs with `DOCS_WARDEN_ADOPTING=1`.
 - **Writing.** The baseline is written atomically. Paths that are not valid UTF-8 are escaped in the JSON.
-- **Renames.** A renamed document carries no entries with it: the old entries go stale and the violations show up under the new name.
+- **Renames.** `rename-map` moves entries with their files and rewrites paths in keys, including relative link targets. Counts are preserved. A manual rename leaves the old entries stale. The staged growth check still compares the exact keys against the parent revisions, so a migration that changes baseline keys needs the same `DOCS_WARDEN_ADOPTING=1` review as initial adoption.
 
 ## Summary
 
@@ -237,6 +263,7 @@ These are found left to right in one pass, so `<!--` inside inline code opens no
 | `assetOwners` | none | folder → file whose existence keeps the folder used |
 | `codeRoots` | whole repository | where **code-to-docs** looks |
 | `exclude` | none | git glob patterns of files that are not checked; links into them are still resolved |
+| `generatedPatterns` | `["**/Generated/**"]` | git globs for files that `rename-map` leaves to their generators. An empty list disables this exception. The checks still read these files |
 | `externalRepos` | none | first path components that name other repositories |
 | `resolveBareNames` | `false` | resolve `File.cs:12 → Symbol` by a unique file name |
 | `sectionRefs` | `false` | allow `docs/x.md § N` in code |
@@ -250,7 +277,7 @@ These are found left to right in one pass, so `<!--` inside inline code opens no
 
 **Validation.** Every key is type-checked. Paths must stay inside the repository. An unknown key or a wrong type is a setup error.
 
-**`exclude` patterns** follow git's glob rules and are relative to the repository root:
+**`exclude` and `generatedPatterns`** follow git's glob rules and are relative to the repository root:
 - `*` stays inside one folder;
 - `**/` crosses folders;
 - `notes/**` covers everything under `notes/`.
@@ -306,4 +333,4 @@ These rules are kept by people and agents:
 
 ## Related plans
 
-- [Linter plan](../plans/linter.md): renaming documents with their baseline entries, moving line numbers, setting up and updating projects.
+- The [linter plan](../plans/linter.md) covers moving line numbers and setting up and updating projects.

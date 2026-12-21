@@ -1,21 +1,14 @@
 # Linter: what is left
 
-The linter is built and described in [spec/linter.md](../spec/linter.md). The reports on building it and on its review: [linter core](../reports/2026-12-21-linter-core.md), [review and version 0.2.0](../reports/2026-12-21-linter-review.md). This plan holds what is not built yet.
+The [linter spec](../spec/linter.md) describes the current commands and checks.
 
 ## Commands
 
 | Command | What it will do | Why it is needed |
 |---|---|---|
-| `warden.py rename-map <map.json>` | rewrite links in documents, code, configuration and agent instructions by a map of old and new paths with anchors, and move baseline entries with the documents | moving a hundred documents by hand breaks links; today a renamed document leaves stale baseline entries behind |
 | `warden.py reanchor` | move line numbers of `path:line → Symbol` references to where the symbol now stands, carrying them through `git diff`; references whose symbol is gone are only reported | without it, every edit above a referenced line forces a manual fix |
 | `warden.py init` | create the genre folders with their `README.md`, `docs/README.md` from the template, `docs-warden.json`, the hook shims, and print the agent snippet | a new project should start in one command, with a clean first check |
 | `warden.py update` | replace the copy of `warden.py` with the latest version from this repository and show what changed | copies in projects drift from the source |
-
-`rename-map` also has to handle:
-
-- symbolic links whose target is a moved document: retarget them;
-- generated source files: report them, so their generator is run instead of a text replacement;
-- links in a tracker such as Trello: print the map in a form a script can apply through the tracker's API.
 
 ## Measurements
 

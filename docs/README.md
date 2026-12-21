@@ -13,7 +13,7 @@ This repository follows its own rules, and `warden.py` checks it on every commit
 
 | Document | Answers |
 |---|---|
-| [linter.md](plans/linter.md) | What is left to build: renaming documents, moving line numbers, setting up and updating projects, adopters |
+| [linter.md](plans/linter.md) | What remains for line references, project setup, updates and adopters |
 
 ## reports
 
@@ -21,6 +21,7 @@ This repository follows its own rules, and `warden.py` checks it on every commit
 |---|---|
 | [2026-12-21-linter-core.md](reports/2026-12-21-linter-core.md) | What the linter core contains, how it was tested, what its first run on a real project found |
 | [2026-12-21-linter-review.md](reports/2026-12-21-linter-review.md) | What two independent reviews of the linter found, what version 0.2.0 fixed, how it was tested |
+| [2026-12-21-rename-map.md](reports/2026-12-21-rename-map.md) | How version 0.3.0 was tested for file moves, reference updates and baseline migration |
 
 ## research
 

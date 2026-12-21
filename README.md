@@ -4,7 +4,7 @@ Rules for keeping a project's documentation easy to search and true to the code,
 
 Written for projects where people and coding agents (Claude Code, Codex) write the documentation together and it grows faster than anyone can reread it.
 
-**Status:** rules 0.2, linter 0.2. The linter checks everything listed below; commands for renaming documents and setting up projects are [planned](docs/plans/linter.md).
+The linter (0.3.0) implements the checks below for rules 0.2. Its [rename-map command](docs/spec/linter.md#moving-files-with-rename-map) moves files and updates references and baseline entries.
 
 ## The idea in one table
 
@@ -49,6 +49,7 @@ It does not check the meaning of prose. That stays with people and agents.
 - [Linter plan](docs/plans/linter.md): what is left to build.
 - [Report on the linter core](docs/reports/2026-12-21-linter-core.md): tests and the first run on a real project.
 - [Review and version 0.2.0](docs/reports/2026-12-21-linter-review.md): what two independent reviews found and what was fixed.
+- [File moves in version 0.3.0](docs/reports/2026-12-21-rename-map.md) covers the migration tests.
 - [Approaches considered](docs/research/approaches.md): measurements in two projects, OpenSpec, ADR, Diátaxis, status fields, hook frameworks, and why each was taken or not.
 
 ## Using it
