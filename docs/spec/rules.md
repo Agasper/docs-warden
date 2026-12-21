@@ -118,7 +118,7 @@ These forms are written so that a linter can verify them. How the linter of this
 
 ### 6.1 References to code
 
-**Rule.** A reference to code is a contract only in two forms: a Markdown link to the file, or a path from the repository root in backticks: `` `src/Sim/World.cs` ``. Both must resolve. Short file names, glob patterns, file extensions and command examples are plain text and are not checked.
+**Rule.** A reference to code is a contract only in two forms: a Markdown link to the file, or a path from the repository root in backticks: `` `src/Sim/World.cs` ``. Both must resolve. Short file names, glob patterns, file extensions and command examples are plain text and are not checked. So are paths to files that git ignores, such as build output or local secrets: a guide may say where they go.
 
 A current document references a line only together with a symbol that stands on it: `` `src/Sim/World.cs:710 → SquadSenses` ``. A bare line number is an error. Reports use commit permalinks instead (§4). Plans may name files that do not exist yet, so their paths are not checked.
 
@@ -155,7 +155,7 @@ A source is either a simple expression in the marker (a regular expression over 
 
 ### 6.3 References from code to documents
 
-**Rule.** Code refers to a document by its path from the repository root and a heading anchor:
+**Rule.** Code refers to a document by its path from the repository root, with a heading anchor when it points at a section:
 
 ```
 // Activation order: docs/spec/tech/config.md#activation

@@ -1,45 +1,57 @@
 #!/usr/bin/env python3
 """docs-warden: keeps project documentation findable and true to the code.
 
-Rules:              https://github.com/Agasper/docs-warden/blob/main/docs/spec/rules.md
+Rules:               https://github.com/Agasper/docs-warden/blob/main/docs/spec/rules.md
 How this file works: https://github.com/Agasper/docs-warden/blob/main/docs/spec/linter.md
 
 Copy this file into a project as tools/docs-warden/warden.py. It needs Python 3.9 or
-later and git, nothing else.
+later and git 2.24 or later, nothing else.
 
     warden.py                          check the working tree
     warden.py --staged --quiet         check what is being committed (used by the hook)
-    warden.py --report                 list every violation of every check, never fail
+    warden.py --report                 list every violation of every check
     warden.py --accept-baseline        drop baseline entries that no longer match
+    warden.py --accept-baseline --staged
+                                       the same for the staged version; stages the baseline
     warden.py --accept-baseline --adopting
                                        record all current violations (only while adopting)
     warden.py generate                 rewrite generated blocks from their sources
-    warden.py assets [--delete]        list unused assets, or remove them with git rm
+    warden.py assets [--delete]        list unused assets, or remove them
     warden.py install-hooks            install the pre-commit and pre-merge-commit shims
+
+Plugins are Python code from the checked repository and run with your rights. Run
+this only on repositories you trust, or pass --no-plugins.
 """
 
 from __future__ import annotations
 
 import argparse
 import difflib
-import fnmatch
+import hashlib
+import html
 import importlib.util
 import json
 import os
 import posixpath
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from urllib.parse import unquote
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+MIN_GIT = (2, 24)
 SETTINGS_FILE = "docs-warden.json"
 HOOK_MARK = "# docs-warden shim"
+HOOK_NAMES = ("pre-commit", "pre-merge-commit")
 ADOPTING_ENV = "DOCS_WARDEN_ADOPTING"
 
 CORE_CHECKS = (
@@ -52,9 +64,9 @@ CORE_CHECKS = (
     "assets",
     "local-results",
 )
-# Genres whose documents describe the past: their links into code are not checked,
-# because the code they talk about may be long gone (rules §4, §5).
-FROZEN_GENRES = ("reports", "research")
+# Documents whose references into code are not contracts: reports and research
+# describe code as it was, plans describe code that does not exist yet.
+NO_CODE_CONTRACT = ("reports", "research", "plans", "attic")
 FILE_MODES = ("100644", "100755")
 SYMLINK = "120000"
 GITLINK = "160000"
@@ -87,7 +99,11 @@ DEFAULTS = {
 
 
 class WardenError(Exception):
-    """A problem with the setup, not with the documentation. Exit code 2."""
+    """A problem with the setup or the environment, not with the documentation. Exit code 2."""
+
+
+class SourceError(Exception):
+    """A marker that cannot be evaluated; reported as a violation of the document."""
 
 
 # --------------------------------------------------------------------------- git
@@ -107,6 +123,11 @@ def text(raw: bytes) -> str:
     return raw.decode("utf-8", "surrogateescape")
 
 
+def git_version(root: str) -> tuple:
+    found = re.search(rb"(\d+)\.(\d+)", run_git(root, ["--version"]))
+    return (int(found.group(1)), int(found.group(2))) if found else (0, 0)
+
+
 def cat_file_batch(root: str, shas: list) -> dict:
     uniq = list(dict.fromkeys(shas))
     if not uniq:
@@ -118,11 +139,46 @@ def cat_file_batch(root: str, shas: list) -> dict:
         header = out[pos:end].split(b" ")
         pos = end + 1
         if len(header) < 3:
-            continue
+            raise WardenError(f"git cannot find object {sha}; the index may be damaged")
         size = int(header[2])
         result[sha] = out[pos:pos + size]
         pos += size + 1
     return result
+
+
+def glob_to_regex(pattern: str):
+    """Git `:(glob)` semantics: `*` and `?` stay inside one path component,
+    `**/` matches any number of folders, a trailing `/**` everything inside."""
+    out, i, n = [], 0, len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            out.append("(?:[^/]*/)*")
+            i += 3
+            continue
+        if pattern.startswith("/**", i) and i + 3 == n:
+            out.append("/.*")
+            i += 3
+            continue
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        ch = pattern[i]
+        if ch == "*":
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        elif ch == "[" and pattern.find("]", i + 2) > 0:
+            end = pattern.find("]", i + 2)
+            body = pattern[i + 1:end]
+            if body.startswith("!"):
+                body = "^" + body[1:]
+            out.append("[" + body.replace("\\", "\\\\") + "]")
+            i = end
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    return re.compile("^" + "".join(out) + "$")
 
 
 class Snapshot:
@@ -134,19 +190,27 @@ class Snapshot:
 
     def __init__(self, root: str, staged: bool):
         self.root = root
+        self.root_real = os.path.realpath(root)
         self.staged = staged
         self.entries = {}
         self._sha = {}
         self._cache = {}
         if staged:
+            conflicts = set()
             for rec in run_git(root, ["ls-files", "--stage", "-z"]).split(b"\0"):
                 if not rec:
                     continue
                 meta, _, raw_path = rec.partition(b"\t")
-                mode, sha, _stage = meta.split(b" ")
+                mode, sha, stage = meta.split(b" ")
                 path = text(raw_path)
+                if stage != b"0":
+                    conflicts.add(path)
+                    continue
                 self.entries[path] = text(mode)
                 self._sha[path] = text(sha)
+            if conflicts:
+                names = ", ".join(sorted(conflicts)[:10])
+                raise WardenError(f"unresolved merge conflict in {names}; resolve it before checking")
         else:
             listed = run_git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
             for raw_path in listed.split(b"\0"):
@@ -168,8 +232,12 @@ class Snapshot:
             parts = path.split("/")
             for i in range(1, len(parts)):
                 self.dirs.add("/".join(parts[:i]))
-        self.top_level = {path.split("/", 1)[0] for path in self.entries}
+        head = run_git(root, ["ls-tree", "--name-only", "-z", "HEAD"], ok=(0, 128))
+        # Top-level names of this version and of HEAD: a path into a folder that this
+        # commit deletes is still recognised as a path.
+        self.roots = {p.split("/", 1)[0] for p in self.entries} | {text(n) for n in head.split(b"\0") if n}
         self._by_name = None
+        self.read_many([p for p, m in self.entries.items() if m == SYMLINK])
 
     def is_file(self, path: str) -> bool:
         return self.entries.get(path) in FILE_MODES
@@ -185,13 +253,13 @@ class Snapshot:
         return self._by_name.get(name, [])
 
     def read_many(self, paths) -> None:
-        need = [p for p in paths if p not in self._cache and p in self.entries]
+        need = [p for p in dict.fromkeys(paths) if p and p not in self._cache and p in self.entries]
         if not need:
             return
         if self.staged:
             data = cat_file_batch(self.root, [self._sha[p] for p in need])
             for path in need:
-                self._cache[path] = data.get(self._sha[path], b"")
+                self._cache[path] = data[self._sha[path]]
             return
         for path in need:
             full = os.path.join(self.root, path)
@@ -201,43 +269,62 @@ class Snapshot:
                 else:
                     with open(full, "rb") as fh:
                         self._cache[path] = fh.read()
-            except OSError:
-                self._cache[path] = b""
+            except OSError as exc:
+                raise WardenError(f"cannot read {path}: {exc.strerror}; if another process changed it, run again")
 
     def read_bytes(self, path: str) -> bytes:
         self.read_many([path])
         return self._cache.get(path, b"")
 
     def read_text(self, path: str) -> str:
-        return self.read_bytes(path).decode("utf-8", "replace").lstrip("﻿")
+        return self.read_bytes(path).decode("utf-8", "replace").lstrip("\ufeff")
 
-    def follow(self, path: str, trail: list = None, _seen=None):
+    def inside(self, absolute: str):
+        """The repository path of an absolute path inside this repository, or None."""
+        for base in (self.root, self.root_real):
+            base = base.rstrip("/") + "/"
+            if absolute.startswith(base):
+                return absolute[len(base):]
+        return None
+
+    def follow(self, path: str, trail: list = None):
         """`path` with every symbolic link on the way replaced by its target.
 
-        The result need not exist. Returns "" for the repository root and None
-        when the path leaves the repository. Links passed go into `trail`.
+        Components are resolved one by one, so `..` after a link goes up from the
+        link's target, as the file system does. The result need not exist.
+        Returns "" for the repository root and None when the path leaves the
+        repository. Links passed go into `trail`.
         """
-        norm = posixpath.normpath(path) if path else "."
-        if norm == ".":
-            return ""
-        if norm == ".." or norm.startswith("../") or norm.startswith("/"):
+        if path.startswith("/"):
             return None
-        parts = norm.split("/")
-        for i in range(1, len(parts) + 1):
-            prefix = "/".join(parts[:i])
-            if self.entries.get(prefix) == SYMLINK:
-                seen = _seen or set()
-                if prefix in seen:
+        pending = [c for c in path.split("/") if c not in ("", ".")]
+        done = []
+        hops = 0
+        while pending:
+            part = pending.pop(0)
+            if part == "..":
+                if not done:
                     return None
-                seen.add(prefix)
+                done.pop()
+                continue
+            done.append(part)
+            prefix = "/".join(done)
+            if self.entries.get(prefix) == SYMLINK:
+                hops += 1
+                if hops > 40:
+                    return None
                 if trail is not None:
                     trail.append(prefix)
                 target = text(self.read_bytes(prefix))
+                done.pop()
                 if target.startswith("/"):
-                    return None
-                joined = posixpath.join(posixpath.dirname(prefix), target, *parts[i:])
-                return self.follow(joined, trail, seen)
-        return norm
+                    inner = self.inside(target)
+                    if inner is None:
+                        return None
+                    done = []
+                    target = inner
+                pending = [c for c in target.split("/") if c not in ("", ".")] + pending
+        return "/".join(done)
 
     def resolve(self, path: str, trail: list = None):
         """The real path of `path` in this snapshot, or None if it does not exist."""
@@ -248,60 +335,176 @@ class Snapshot:
             return real
         return None
 
+    def in_submodule(self, path: str) -> bool:
+        parts = path.split("/")
+        return any(self.entries.get("/".join(parts[:i])) == GITLINK for i in range(1, len(parts)))
+
     def grep(self, args: list, pathspecs: list) -> list:
-        """Run git grep over this snapshot. Returns raw output lines split on NUL."""
-        cmd = ["grep", "-I", "-z", "--full-name"]
+        """Run git grep with line numbers over this snapshot: (path, line, content)."""
+        cmd = ["grep", "--no-color", "--no-column", "-I", "-z", "--full-name", "-n"]
         cmd += ["--cached"] if self.staged else ["--untracked"]
         out = run_git(self.root, cmd + args + ["--"] + pathspecs, ok=(0, 1))
-        return [line.split(b"\0") for line in out.split(b"\n") if line]
+        rows = []
+        for line in out.split(b"\n"):
+            if not line:
+                continue
+            parts = line.split(b"\0", 2)
+            if len(parts) != 3 or not parts[1].isdigit():
+                raise WardenError("unexpected output from git grep; check the grep settings in your git config")
+            rows.append((text(parts[0]), int(parts[1]), text(parts[2])))
+        return rows
+
+
+class IgnoreRules:
+    """Which paths the project's .gitignore files ignore, in the checked version only.
+
+    git check-ignore reads the working tree and personal exclude files. To keep
+    the result independent of both, the .gitignore files of the snapshot are
+    copied into an empty scratch repository and asked there.
+    """
+
+    def __init__(self, snap: Snapshot):
+        self.snap = snap
+        self.cache = {}
+        self.folder = None
+
+    def _prepare(self) -> None:
+        self.folder = tempfile.mkdtemp(prefix="docs-warden-ignore-")
+        run_git(self.folder, ["-c", "init.templateDir=", "init", "-q"])
+        sources = [p for p in self.snap.files() if posixpath.basename(p) == ".gitignore"]
+        self.snap.read_many(sources)
+        for path in sources:
+            target = os.path.join(self.folder, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as fh:
+                fh.write(self.snap.read_bytes(path))
+
+    def check(self, paths) -> None:
+        need = [p for p in dict.fromkeys(paths) if p and p not in self.cache and not p.startswith("../")]
+        if not need:
+            return
+        if self.folder is None:
+            self._prepare()
+        out = run_git(
+            self.folder,
+            ["-c", f"core.excludesFile={os.devnull}", "check-ignore", "-z", "--stdin", "--no-index"],
+            stdin=("\0".join(need) + "\0").encode("utf-8", "surrogateescape"),
+            ok=(0, 1),
+        )
+        hits = {text(p) for p in out.split(b"\0") if p}
+        for path in need:
+            self.cache[path] = path in hits
+
+    def ignored(self, path: str) -> bool:
+        self.check([path])
+        return self.cache.get(path, False)
+
+    def close(self) -> None:
+        if self.folder:
+            shutil.rmtree(self.folder, ignore_errors=True)
 
 
 # --------------------------------------------------------------------- markdown
 
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+BLOCKQUOTE = re.compile(r"^(?: {0,3}> ?)+")
 LINK = re.compile(
-    r"(!?)\[((?:[^\[\]\\]|\\.|\[[^\[\]]*\])*)\]"
+    r"(!?)\[((?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*)\]"
     r"\(\s*(<[^<>\n]*>|(?:[^\s()\\]|\\.|\((?:[^\s()\\]|\\.)*\))*)"
     r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?\s*\)"
 )
-REFDEF = re.compile(r"^ {0,3}\[(?!\^)((?:[^\]\\]|\\.)+)\]:\s*(<[^<>\n]*>|\S+)")
-HTML_ATTR = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
-HTML_ANCHOR = re.compile(r"""<a\s[^>]*\b(?:name|id)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
-MARKER = re.compile(r"<!--\s*(/?)(lint:list|lint:value|generated:[\w.-]+)\s*(.*?)\s*-->")
-COMMENT = re.compile(r"<!--.*?-->")
+FULL_REF = re.compile(r"(!?)\[((?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*)\]\[((?:[^\[\]\\]|\\.)*)\]")
+SHORT_REF = re.compile(r"(!?)\[((?:[^\[\]\\]|\\.)+)\](?![\[(:])")
+REFDEF = re.compile(
+    r"^ {0,3}\[(?!\^)((?:[^\[\]\\]|\\.)+)\]:[ \t]*(<[^<>\n]*>|\S+)"
+    r"(?:[ \t]+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?[ \t]*$"
+)
+HTML_TAG = re.compile(r"<[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>")
+HTML_ATTR = re.compile(r"""\b(href|src|name|id)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+MARKER = re.compile(r"^<!--\s*(/?)(lint:list|lint:value|generated:[\w.-]+)\s*(.*?)\s*-->$", re.S)
 TICKS = re.compile(r"`+")
+SPECIAL = re.compile(r"[\\`<]")
 SECTION_NUMBER = re.compile(r"^(\d+(?:\.\d+)*)\.?(?:\s|$)")
 EXTERNAL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:|^//")
 LINE_ANCHOR = re.compile(r"^L\d+(?:-L?\d+)?$")
-LINK_IN_HEADING = re.compile(r"!\[[^\]]*\]\([^)]*\)|\[([^\]]*)\]\([^)]*\)")
-TAG = re.compile(r"<[^>]+>")
+ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
+HEADING_IMAGE = re.compile(r"!\[(?:[^\[\]\\]|\\.)*\]\([^)]*\)")
+HEADING_LINK = re.compile(r"\[((?:[^\[\]\\]|\\.)*)\]\([^)]*\)")
+STAR_EMPHASIS = re.compile(r"(\*+)(?=\S)(.+?)(?<=\S)\1")
+UNDERSCORE_EMPHASIS = re.compile(r"(?<![^\W_])(_+)(?=\S)(.+?)(?<=\S)\1(?![^\W_])")
 
 
-def code_spans(line: str) -> list:
-    """Inline code spans of one line: (start, end, content)."""
-    runs = [(m.start(), m.end()) for m in TICKS.finditer(line)]
-    spans, i = [], 0
-    while i < len(runs):
-        start, end = runs[i]
-        length = end - start
-        if start > 0 and line[start - 1] == "\\":
-            i += 1
+def scan_inline(line: str, in_comment: bool):
+    """Split one line into what a reader sees and what is code or comment.
+
+    Scans left to right, as Markdown does: a backtick run opens a code span only
+    if a run of the same length closes it; `<!--` opens a comment that may end on
+    a later line. Returns (visible text with code and comments blanked, code spans
+    as (start, end, content), closed comments as (start, end), still in comment).
+    """
+    n = len(line)
+    chars = list(line)
+    spans, comments = [], []
+
+    def blank(start, end):
+        for k in range(start, end):
+            chars[k] = " "
+
+    i = 0
+    if in_comment:
+        end = line.find("-->")
+        if end < 0:
+            return " " * n, spans, comments, True
+        blank(0, end + 3)
+        i = end + 3
+    while i < n:
+        special = SPECIAL.search(line, i)
+        if not special:
+            break
+        i = special.start()
+        ch = line[i]
+        if ch == "\\":
+            i += 2
             continue
-        for j in range(i + 1, len(runs)):
-            if runs[j][1] - runs[j][0] == length:
-                spans.append((start, runs[j][1], line[end:runs[j][0]]))
-                i = j + 1
-                break
-        else:
-            i += 1
-    return spans
+        if ch == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            length = j - i
+            close = None
+            for run in TICKS.finditer(line, j):
+                if run.end() - run.start() == length:
+                    close = run
+                    break
+            if close is None:
+                i = j
+                continue
+            spans.append((i, close.end(), line[j:close.start()]))
+            blank(i, close.end())
+            i = close.end()
+            continue
+        if line.startswith("<!--", i):
+            end = line.find("-->", i + 4)
+            if end < 0:
+                blank(i, n)
+                return "".join(chars), spans, comments, True
+            comments.append((i, end + 3))
+            blank(i, end + 3)
+            i = end + 3
+            continue
+        i += 1
+    return "".join(chars), spans, comments, False
 
 
 def heading_text(raw: str) -> str:
     """Approximately the text GitHub renders for a heading."""
+    raw = HEADING_IMAGE.sub("", raw)
+    raw = HEADING_LINK.sub(lambda m: m.group(1), raw)
+    _visible, spans, _comments, _open = scan_inline(raw, False)
     parts, last = [], 0
-    for start, end, content in code_spans(raw):
+    for start, end, content in spans:
         parts.append((False, raw[last:start]))
         parts.append((True, content))
         last = end
@@ -309,34 +512,53 @@ def heading_text(raw: str) -> str:
     out = []
     for is_code, chunk in parts:
         if not is_code:
-            chunk = LINK_IN_HEADING.sub(lambda m: m.group(1) or "", chunk)
-            chunk = TAG.sub("", chunk)
-            chunk = re.sub(r"\\(.)", r"\1", chunk)
-            chunk = chunk.replace("*", "")
-            chunk = re.sub(r"(?<!\w)_+|_+(?!\w)", "", chunk)
+            protected = []
+
+            def keep(match):
+                protected.append(match.group(1))
+                return f"\ue000{len(protected) - 1}\ue001"
+
+            chunk = ESCAPED.sub(keep, chunk)
+            chunk = re.sub(r"<[^>]+>", "", chunk)
+            for _ in range(3):
+                chunk = STAR_EMPHASIS.sub(r"\2", chunk)
+                chunk = UNDERSCORE_EMPHASIS.sub(r"\2", chunk)
+            chunk = re.sub("\ue000(\\d+)\ue001", lambda m: protected[int(m.group(1))], chunk)
+            chunk = html.unescape(chunk)
         out.append(chunk)
     return "".join(out).strip()
 
 
 def github_slug(raw: str) -> str:
     """Heading anchor as GitHub builds it: lower case, punctuation removed,
-    each space turned into a hyphen, letters of any script kept."""
+    each space turned into a hyphen, letters and digits of any script kept."""
     out = []
     for ch in heading_text(raw).lower():
         if ch in " -":
             out.append("-")
             continue
         cat = unicodedata.category(ch)
-        if cat[0] in "LMN" or cat == "Pc":
+        if cat[0] in "LM" or cat in ("Nd", "Nl", "Pc"):
             out.append(ch)
     return "".join(out)
+
+
+def unescape_target(target: str) -> str:
+    target = target.strip()
+    if target.startswith("<") and target.endswith(">"):
+        target = target[1:-1]
+    return ESCAPED.sub(r"\1", target)
+
+
+def label_key(label: str) -> str:
+    return " ".join(ESCAPED.sub(r"\1", label).split()).lower()
 
 
 @dataclass
 class Ref:
     line: int
     target: str
-    kind: str
+    kind: str  # link, image, html, reference (a use of a definition), definition
 
 
 @dataclass
@@ -357,8 +579,8 @@ class Marker:
 
 
 class MdDoc:
-    """The parts of a Markdown file the checks need. Fenced code blocks, inline
-    code and HTML comments never contain links; markers are read from comments."""
+    """The parts of a Markdown file the checks need. Code blocks, inline code and
+    HTML comments never contain links; markers are read from comments."""
 
     def __init__(self, path: str, source: str):
         self.path = path
@@ -369,80 +591,137 @@ class MdDoc:
         self.markers = []
         self.anchors = set()
         self.sections = {}
-        self._parse()
+        self.definitions = {}
+        self._occurrences = {}
+        self._visible = []
+        self._heading_lines = set()
+        self._parse_lines()
+        self._parse_links()
 
-    def _parse(self) -> None:
+    def _slug(self, raw: str) -> str:
+        base = github_slug(raw)
+        slug = base
+        while slug in self._occurrences:
+            self._occurrences[base] += 1
+            slug = f"{base}-{self._occurrences[base]}"
+        self._occurrences[slug] = 0
+        return slug
+
+    def _parse_lines(self) -> None:
         fence = None
         in_comment = False
-        slug_count = Counter()
         for number, raw in enumerate(self.lines, 1):
-            if fence:
-                match = re.match(r"^ {0,3}(`{3,}|~{3,})\s*$", raw)
-                if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
-                    fence = None
-                continue
-            opening = FENCE.match(raw)
-            if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
-                fence = opening.group(1)
-                continue
-            visible = raw
-            for start_col, end_col, _content in reversed(code_spans(raw)):
-                visible = visible[:start_col] + " " * (end_col - start_col) + visible[end_col:]
-            for match in MARKER.finditer(visible):
-                self.markers.append(
-                    Marker(number, match.end(), bool(match.group(1)), match.group(2), match.group(3))
-                )
-            line = raw
-            if in_comment:
-                end = line.find("-->")
-                if end < 0:
+            if not in_comment:
+                if fence:
+                    closing = FENCE_CLOSE.match(raw)
+                    if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence):
+                        fence = None
+                    self._visible.append("")
                     continue
-                line = " " * (end + 3) + line[end + 3:]
-                in_comment = False
-            line = COMMENT.sub(lambda m: " " * len(m.group(0)), line)
-            start = line.find("<!--")
-            if start >= 0:
-                line = line[:start]
-                in_comment = True
-            for match in HTML_ANCHOR.finditer(line):
-                self.anchors.add((match.group(1) or match.group(2) or "").lower())
-            spans = code_spans(line)
-            for start_col, end_col, content in spans:
+                opening = FENCE.match(raw)
+                if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
+                    fence = opening.group(1)
+                    self._visible.append("")
+                    continue
+            visible, spans, comments, in_comment = scan_inline(raw, in_comment)
+            self._visible.append(visible)
+            for _start, _end, content in spans:
                 self.code.append((number, content))
-            clean = line
-            for start_col, end_col, _content in reversed(spans):
-                clean = clean[:start_col] + " " * (end_col - start_col) + clean[end_col:]
-            heading = ATX.match(clean)
+            for start, end in comments:
+                marker = MARKER.match(raw[start:end])
+                if marker:
+                    self.markers.append(Marker(number, end, bool(marker.group(1)), marker.group(2), marker.group(3)))
+            for tag in HTML_TAG.finditer(visible):
+                for attr in HTML_ATTR.finditer(tag.group(0)):
+                    value = attr.group(2) if attr.group(2) is not None else (attr.group(3) or "")
+                    if attr.group(1).lower() in ("name", "id"):
+                        self.anchors.add(value.lower())
+                    else:
+                        self.refs.append(Ref(number, value, "html"))
+            quote = BLOCKQUOTE.match(visible)
+            cut = quote.end() if quote else 0
+            heading = ATX.match(visible[cut:])
             if heading:
-                raw_text = (heading.group(2) or "").strip()
-                # the heading text keeps its code spans for the anchor
-                original = ATX.match(line)
-                raw_text = (original.group(2) or "").strip() if original else raw_text
-                base = github_slug(raw_text)
-                slug = base if slug_count[base] == 0 else f"{base}-{slug_count[base]}"
-                slug_count[base] += 1
+                with_code = list(raw)
+                for start, end in comments:
+                    for k in range(start, end):
+                        with_code[k] = " "
+                original = ATX.match("".join(with_code)[cut:])
+                raw_text = ((original.group(2) if original else heading.group(2)) or "").strip()
+                slug = self._slug(raw_text)
                 self.anchors.add(slug)
                 self.headings.append(Heading(number, len(heading.group(1)), raw_text, slug))
+                self._heading_lines.add(number)
                 numbered = SECTION_NUMBER.match(heading_text(raw_text))
                 if numbered:
                     self.sections.setdefault(numbered.group(1), number)
-            for match in LINK.finditer(clean):
-                if match.start() > 0 and clean[match.start() - 1] == "\\":
-                    continue
-                kind = "image" if match.group(1) else "link"
-                self.refs.append(Ref(number, match.group(3), kind))
-            definition = REFDEF.match(clean)
+            definition = REFDEF.match(visible)
             if definition:
-                self.refs.append(Ref(number, definition.group(2), "definition"))
-            for match in HTML_ATTR.finditer(clean):
-                self.refs.append(Ref(number, match.group(1) or match.group(2) or "", "html"))
+                key = label_key(definition.group(1))
+                target = definition.group(2)
+                self.definitions.setdefault(key, target)
+                self.refs.append(Ref(number, target, "definition"))
 
-    def section_ranges(self, titles) -> list:
-        """Line ranges (first, last) of sections whose heading text is in `titles`."""
+    def _blocks(self):
+        """Paragraph-like runs of visible lines: (first line number, text)."""
+        block, first = [], None
+        for number, visible in enumerate(self._visible, 1):
+            if not visible.strip() or number in self._heading_lines:
+                if block:
+                    yield first, "\n".join(block)
+                    block, first = [], None
+                if number in self._heading_lines:
+                    yield number, visible
+                continue
+            if REFDEF.match(visible):
+                continue
+            if first is None:
+                first = number
+            block.append(visible)
+        if block:
+            yield first, "\n".join(block)
+
+    def _parse_links(self) -> None:
+        for first, block in self._blocks():
+            used = list(block)
+
+            def add_inline(source, base_line, top):
+                for match in LINK.finditer(source):
+                    if match.start() > 0 and source[match.start() - 1] == "\\":
+                        continue
+                    line = base_line + source.count("\n", 0, match.start())
+                    kind = "image" if match.group(1) else "link"
+                    self.refs.append(Ref(line, match.group(3), kind))
+                    add_inline(match.group(2), line, False)
+                    if top:
+                        for k in range(match.start(), match.end()):
+                            if used[k] != "\n":
+                                used[k] = " "
+
+            add_inline(block, first, True)
+            rest = "".join(used)
+            for match in FULL_REF.finditer(rest):
+                label = match.group(3) or match.group(2)
+                target = self.definitions.get(label_key(label))
+                if target is not None:
+                    line = first + rest.count("\n", 0, match.start())
+                    self.refs.append(Ref(line, target, "reference"))
+            rest = FULL_REF.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), rest)
+            for match in SHORT_REF.finditer(rest):
+                label = match.group(2)
+                if label.startswith("^"):
+                    continue
+                target = self.definitions.get(label_key(label))
+                if target is not None:
+                    line = first + rest.count("\n", 0, match.start())
+                    self.refs.append(Ref(line, target, "reference"))
+
+    def section_ranges(self, titles, level: int = 2) -> list:
+        """Line ranges (first, last) of level-`level` sections whose heading is in `titles`."""
         ranges = []
         wanted = {t.strip().lower() for t in titles}
         for i, heading in enumerate(self.headings):
-            if heading_text(heading.raw).lower() not in wanted:
+            if heading.level != level or heading_text(heading.raw).lower() not in wanted:
                 continue
             last = len(self.lines)
             for other in self.headings[i + 1:]:
@@ -456,37 +735,68 @@ class MdDoc:
 # --------------------------------------------------------------------- settings
 
 
+def repo_path(value, key: str) -> str:
+    if not isinstance(value, str):
+        raise WardenError(f"{SETTINGS_FILE}: {key} must be a string")
+    cleaned = value.strip().strip("/")
+    norm = posixpath.normpath(cleaned) if cleaned else ""
+    if value.strip().startswith("/") or norm in ("", ".", "..") or norm.startswith("../"):
+        raise WardenError(f"{SETTINGS_FILE}: {key} must be a path inside the repository: {value!r}")
+    return norm
+
+
+def string_list(value, key: str) -> list:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise WardenError(f"{SETTINGS_FILE}: {key} must be a list of strings")
+    return list(value)
+
+
 class Settings:
-    def __init__(self, data: dict):
+    def __init__(self, data):
+        if not isinstance(data, dict):
+            raise WardenError(f"{SETTINGS_FILE}: the settings must be a JSON object")
         unknown = sorted(set(data) - set(DEFAULTS))
         if unknown:
             raise WardenError(f"{SETTINGS_FILE}: unknown settings {', '.join(unknown)}")
         merged = dict(DEFAULTS)
         merged.update(data)
-        self.docs = merged["docs"].strip("/")
-        self.index = merged["index"] or f"{self.docs}/README.md"
-        self.genres = list(merged["genres"])
-        self.extra = list(merged["extraFolders"])
+        self.docs = repo_path(merged["docs"], "docs")
+        self.index = repo_path(merged["index"], "index") if merged["index"] is not None else f"{self.docs}/README.md"
+        self.genres = string_list(merged["genres"], "genres")
+        self.extra = string_list(merged["extraFolders"], "extraFolders")
         folders = merged["assetFolders"]
         if folders is None:
             folders = [f"{self.docs}/assets"]
-        self.asset_folders = [f.strip("/") for f in folders]
-        self.asset_owners = {k.strip("/"): v for k, v in merged["assetOwners"].items()}
-        self.code_roots = [r.strip("/") for r in merged["codeRoots"]]
-        self.exclude = list(merged["exclude"])
-        self.external_repos = set(merged["externalRepos"])
-        self.resolve_bare_names = bool(merged["resolveBareNames"])
-        self.section_refs = bool(merged["sectionRefs"])
+        self.asset_folders = [repo_path(f, "assetFolders") for f in string_list(folders, "assetFolders")]
+        owners = merged["assetOwners"]
+        if not isinstance(owners, dict) or not all(isinstance(v, str) for v in owners.values()):
+            raise WardenError(f"{SETTINGS_FILE}: assetOwners must map folders to files")
+        self.asset_owners = {repo_path(k, "assetOwners"): repo_path(v, "assetOwners") for k, v in owners.items()}
+        self.code_roots = [repo_path(r, "codeRoots") for r in string_list(merged["codeRoots"], "codeRoots")]
+        self.exclude = string_list(merged["exclude"], "exclude")
+        self.exclude_rx = [glob_to_regex(g) for g in self.exclude]
+        self.external_repos = set(string_list(merged["externalRepos"], "externalRepos"))
+        for key in ("resolveBareNames", "sectionRefs"):
+            if not isinstance(merged[key], bool):
+                raise WardenError(f"{SETTINGS_FILE}: {key} must be true or false")
+        self.resolve_bare_names = merged["resolveBareNames"]
+        self.section_refs = merged["sectionRefs"]
+        if not isinstance(merged["reportNamePattern"], str):
+            raise WardenError(f"{SETTINGS_FILE}: reportNamePattern must be a string")
         try:
-            self.heading_forbidden = [re.compile(p) for p in merged["specHeadingForbidden"]]
+            forbidden = string_list(merged["specHeadingForbidden"], "specHeadingForbidden")
+            self.heading_forbidden = [re.compile(p) for p in forbidden]
             self.report_name = re.compile(merged["reportNamePattern"])
         except re.error as exc:
             raise WardenError(f"{SETTINGS_FILE}: bad regular expression: {exc}")
-        self.related_headings = list(merged["relatedPlansHeadings"])
-        self.local_allowed = set(merged["localResultsAllowedIn"])
-        self.enabled = set(merged["enabled"])
-        self.baseline = merged["baseline"]
-        self.plugins_dir = merged["pluginsDir"]
+        self.related_headings = string_list(merged["relatedPlansHeadings"], "relatedPlansHeadings")
+        self.local_allowed = set(string_list(merged["localResultsAllowedIn"], "localResultsAllowedIn"))
+        self.enabled = set(string_list(merged["enabled"], "enabled"))
+        unknown_checks = self.enabled - set(CORE_CHECKS)
+        if unknown_checks:
+            raise WardenError(f"{SETTINGS_FILE}: unknown checks in enabled: {', '.join(sorted(unknown_checks))}")
+        self.baseline = repo_path(merged["baseline"], "baseline")
+        self.plugins_dir = repo_path(merged["pluginsDir"], "pluginsDir")
 
 
 # ------------------------------------------------------------------------ checks
@@ -514,18 +824,15 @@ class Resolved:
     trail: list = field(default_factory=list)
 
 
-class SourceError(Exception):
-    pass
-
-
 ATTR_KEYS = re.compile(r"(?:^|(?<=\s))(src|in|re|json|where|source)=")
 LINE_REF = re.compile(
     r"^(?P<path>[^\s:`]+\.[A-Za-z0-9]+):(?P<lines>\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)"
     r"(?:\s*(?:→|->)\s*(?P<sym>[A-Za-z_][\w.]*))?$"
 )
 ROOT_PATH = re.compile(r"^[^\s*?<>{}$|\\'\":…]+$")
-NUMBER_SPACES = re.compile(r"[\s   ]")
+NUMBER_SPACES = re.compile(r"[\s\u00a0\u2009\u202f]")
 PATH_TOKEN = re.compile(r"[^\s\"'`()<>\[\]{},;|*=]+")
+QUOTED = re.compile(r"\"([^\"\n]+)\"|'([^'\n]+)'|`([^`\n]+)`|<([^<>\n]+)>|\(([^()\n]+)\)")
 
 
 def parse_attrs(raw: str) -> dict:
@@ -566,7 +873,7 @@ def json_select(data, path: str, where: str = None) -> list:
         raise SourceError(f"cannot read where={where}; write field==value or field!=value")
     field_path, op, literal = match.groups()
     try:
-        value = json.loads(literal)
+        value = json.loads(literal, parse_float=Decimal)
     except ValueError:
         value = literal
     elements = walk([data], tokens[:stars[-1] + 1])
@@ -579,12 +886,26 @@ def json_select(data, path: str, where: str = None) -> list:
     return walk(kept, tokens[stars[-1] + 1:])
 
 
-def normalise_value(value: str):
-    cleaned = NUMBER_SPACES.sub("", str(value)).strip("*`_ ")
+def as_decimal(value: str):
+    cleaned = NUMBER_SPACES.sub("", value)
+    if cleaned.count(",") == 1 and "." not in cleaned:
+        cleaned = cleaned.replace(",", ".")
     try:
-        return float(cleaned.replace(",", "."))
-    except ValueError:
-        return str(value).strip().strip("*`_").strip()
+        return Decimal(cleaned)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def same_value(shown: str, got) -> bool:
+    plain = shown.strip().strip("*`_").strip()
+    if isinstance(got, bool) or got is None:
+        return plain.lower() == json.dumps(got)
+    if not isinstance(got, (str, int, float, Decimal)):
+        return plain == json.dumps(got, ensure_ascii=False)
+    a, b = as_decimal(plain), as_decimal(str(got))
+    if a is not None and b is not None:
+        return a == b
+    return plain == str(got).strip()
 
 
 def normalise_block(block: str) -> str:
@@ -594,6 +915,10 @@ def normalise_block(block: str) -> str:
     while lines and not lines[-1]:
         lines.pop()
     return "\n".join(lines)
+
+
+def fingerprint(value: str) -> str:
+    return hashlib.sha1(value.encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
 class PluginContext:
@@ -606,10 +931,10 @@ class PluginContext:
         self.settings = warden.cfg
 
     def read_text(self, path: str) -> str:
-        return self._w.snap.read_text(path)
+        return self._w.snap.read_text(self._w.real_file(path))
 
     def read_json(self, path: str):
-        return json.loads(self.read_text(path))
+        return json.loads(self.read_text(path), parse_float=Decimal)
 
     def exists(self, path: str) -> bool:
         return self._w.snap.resolve(path) is not None
@@ -622,49 +947,79 @@ class PluginContext:
 
 
 class Warden:
-    def __init__(self, root: str, staged: bool, settings_path: str = None):
+    PRODUCERS = (
+        ("links", ("links", "local-results", "docs-to-code")),
+        ("code-to-docs", ("code-to-docs", "genre")),
+        ("docs-to-code", ("docs-to-code",)),
+        ("values", ("values",)),
+        ("genre", ("genre",)),
+        ("reachability", ("reachability",)),
+        ("assets", ("assets",)),
+    )
+
+    def __init__(self, root: str, staged: bool, settings_path: str = None, plugins: bool = True):
         self.root = root
         self.snap = Snapshot(root, staged)
         self.cfg = Settings(self._load_settings(settings_path))
+        self.ignore = IgnoreRules(self.snap)
         self.violations = []
         self.stats = Counter()
         self.unchecked = defaultdict(list)
         self.local_results = []
         self._docs = {}
-        self._ignored = {}
         self.links = {}
         self._code_hits = None
         self._mentions = None
-        self.sources, self.generators, self.plugin_checks = {}, {}, []
-        self._load_plugins()
+        self.sources, self.generators, self.plugin_checks = {}, {}, {}
+        if plugins:
+            self._load_plugins()
         self.ctx = PluginContext(self)
+
+    def close(self) -> None:
+        self.ignore.close()
 
     # ------------------------------------------------------------ setup
 
-    def _load_settings(self, settings_path: str) -> dict:
-        if settings_path:
-            with open(settings_path, encoding="utf-8") as fh:
-                return json.load(fh)
-        if SETTINGS_FILE in self.snap.entries:
-            try:
+    def _load_settings(self, settings_path: str):
+        try:
+            if settings_path:
+                with open(settings_path, encoding="utf-8") as fh:
+                    return json.load(fh)
+            if SETTINGS_FILE in self.snap.entries:
                 return json.loads(self.snap.read_text(SETTINGS_FILE))
-            except ValueError as exc:
-                raise WardenError(f"{SETTINGS_FILE}: {exc}")
+        except OSError as exc:
+            raise WardenError(f"cannot read settings {settings_path}: {exc.strerror}")
+        except ValueError as exc:
+            raise WardenError(f"{SETTINGS_FILE}: not valid JSON: {exc}")
         return {}
 
     def _load_plugins(self) -> None:
         folder = os.path.join(self.root, self.cfg.plugins_dir)
         if not os.path.isdir(folder):
             return
+        real = os.path.realpath(folder)
+        if not real.startswith(self.snap.root_real + os.sep):
+            raise WardenError(f"pluginsDir {self.cfg.plugins_dir} leads outside the repository")
         for name in sorted(os.listdir(folder)):
             if not name.endswith(".py") or name.startswith("_"):
                 continue
-            spec = importlib.util.spec_from_file_location(f"warden_plugin_{name[:-3]}", os.path.join(folder, name))
+            module_name = "docs_warden_plugin_" + re.sub(r"[^A-Za-z0-9_]", "_", name[:-3])
+            spec = importlib.util.spec_from_file_location(module_name, os.path.join(folder, name))
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            sys.modules[module_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                raise WardenError(f"plugin {name} failed to load: {exc!r}")
             self.sources.update(getattr(module, "SOURCES", {}))
             self.generators.update(getattr(module, "GENERATORS", {}))
-            self.plugin_checks.extend(getattr(module, "CHECKS", []))
+            checks = getattr(module, "CHECKS", {})
+            if not isinstance(checks, dict):
+                raise WardenError(f"plugin {name}: CHECKS must map check names to functions")
+            for check_name in checks:
+                if check_name in CORE_CHECKS or check_name == "baseline":
+                    raise WardenError(f"plugin {name}: check name {check_name} is taken by the core")
+            self.plugin_checks.update(checks)
 
     # ------------------------------------------------------------ helpers
 
@@ -692,7 +1047,11 @@ class Warden:
         return any(self.inside(path, folder) for folder in self.cfg.asset_folders)
 
     def excluded(self, path: str) -> bool:
-        return any(fnmatch.fnmatchcase(path, glob) for glob in self.cfg.exclude)
+        return any(rx.match(path) for rx in self.cfg.exclude_rx)
+
+    def code_contracts(self, path: str) -> bool:
+        """Documents whose references into code must hold."""
+        return self.genre(path) not in NO_CODE_CONTRACT and not self.in_attic(path)
 
     def md_files(self) -> list:
         return [p for p in self.snap.files() if p.endswith(".md") and not self.excluded(p)]
@@ -702,25 +1061,20 @@ class Warden:
             self._docs[path] = MdDoc(path, self.snap.read_text(path))
         return self._docs[path]
 
-    def ignored(self, paths) -> None:
-        need = [p for p in dict.fromkeys(paths)
-                if p and p not in self._ignored and not p.startswith("../")
-                and self.snap.follow(p) == posixpath.normpath(p)]
-        if not need:
-            return
-        out = run_git(
-            self.root,
-            ["check-ignore", "-z", "--stdin", "--no-index"],
-            stdin=("\0".join(need) + "\0").encode("utf-8", "surrogateescape"),
-            ok=(0, 1),
-        )
-        hits = {text(p) for p in out.split(b"\0") if p}
-        for path in need:
-            self._ignored[path] = path in hits
+    def real_file(self, path: str) -> str:
+        real = self.snap.resolve(path)
+        if real is None or not self.snap.is_file(real):
+            raise SourceError(f"source file does not exist: {path}")
+        return real
 
-    def is_ignored(self, path: str) -> bool:
-        self.ignored([path])
-        return self._ignored.get(path, False)
+    def own_excludes(self) -> list:
+        """Files that describe the checks rather than being checked: the linter itself,
+        its settings and its baseline, and whatever the settings exclude."""
+        specs = [f":(exclude){SETTINGS_FILE}", f":(exclude){self.cfg.baseline}"]
+        own = os.path.relpath(os.path.realpath(__file__), self.snap.root_real)
+        if not own.startswith(".."):
+            specs.append(f":(exclude){own.replace(os.sep, '/')}")
+        return specs + [f":(glob,exclude){glob}" for glob in self.cfg.exclude]
 
     def suggest(self, path: str) -> str:
         same = self.snap.by_name(posixpath.basename(path))
@@ -737,29 +1091,16 @@ class Warden:
         close = difflib.get_close_matches(anchor, sorted(doc.anchors), n=1, cutoff=0.5)
         return f"did you mean #{close[0]}?" if close else f"no such heading in {doc.path}"
 
-    def own_files(self) -> list:
-        """The linter does not check its own source."""
-        own = os.path.relpath(os.path.realpath(__file__), os.path.realpath(self.root))
-        return [] if own.startswith("..") else [f":(exclude){own.replace(os.sep, '/')}"]
-
-    def current(self, path: str) -> bool:
-        """Documents that describe the present: everything except reports, research and attic."""
-        return self.genre(path) not in FROZEN_GENRES and not self.in_attic(path)
-
     # ------------------------------------------------------------ link pass
 
     def collect_links(self) -> None:
         """Resolve every link of every Markdown file once; several checks use the result."""
-        files = self.md_files()
+        files = [p for p in self.md_files() if not self.in_attic(p)]
         self.snap.read_many(files)
         for path in files:
-            if self.in_attic(path):
-                continue
             resolved = []
             for ref in self.doc(path).refs:
-                target = ref.target.strip()
-                if target.startswith("<") and target.endswith(">"):
-                    target = target[1:-1]
+                target = unescape_target(ref.target)
                 if not target or EXTERNAL.match(target):
                     continue
                 raw_path, _, anchor = target.partition("#")
@@ -769,74 +1110,67 @@ class Warden:
                     resolved.append(Resolved(ref, path, path, anchor))
                     continue
                 base = "" if raw_path.startswith("/") else posixpath.dirname(path)
-                joined = posixpath.normpath(posixpath.join(base, raw_path.lstrip("/")))
+                joined = posixpath.join(base, raw_path.lstrip("/"))
                 trail = []
                 real = self.snap.resolve(joined, trail)
                 if real is None:
-                    joined = self.snap.follow(joined) or joined
+                    joined = self.snap.follow(joined) or posixpath.normpath(joined)
                 resolved.append(Resolved(ref, joined, real, anchor, trail))
             self.links[path] = resolved
-        self.ignored(r.joined for links in self.links.values() for r in links if r.real is None)
 
-    def report_missing(self, check: str, path: str, line: int, shown: str, joined: str) -> None:
-        if self.is_ignored(joined):
-            genre = self.genre(path)
-            if genre in self.cfg.local_allowed:
-                self.local_results.append(f"{path}:{line} → {shown}")
-            else:
-                allowed = ", ".join(sorted(self.cfg.local_allowed)) or "no"
-                self.add("local-results", path, line, f"link to a local file that git does not keep: {shown}",
-                         f"local results may be linked only from {allowed} documents", shown)
-            return
-        if not self.current(path) and not self.inside(joined, self.cfg.docs):
-            self.unchecked["code links in reports and research"].append(f"{path}:{line}")
-            return
-        self.add(check, path, line, f"broken link: {shown}", self.suggest(joined), shown)
-
-    # ------------------------------------------------------------ check 1
+    # ------------------------------------------------------------ links
 
     def check_links(self) -> None:
+        self.ignore.check(r.joined for links in self.links.values() for r in links if r.real is None)
         for path, resolved in self.links.items():
             for item in resolved:
                 self.stats["links"] += 1
                 shown = item.ref.target
+                line = item.ref.line
                 if item.real is None:
-                    self.report_missing("links", path, item.ref.line, shown, item.joined)
+                    if self.snap.in_submodule(item.joined):
+                        self.unchecked["links into submodules"].append(f"{path}:{line}")
+                    elif self.ignore.ignored(item.joined):
+                        if self.genre(path) in self.cfg.local_allowed:
+                            self.local_results.append(f"{path}:{line} → {shown}")
+                        else:
+                            allowed = ", ".join(sorted(self.cfg.local_allowed)) or "no"
+                            self.add("local-results", path, line,
+                                     f"link to a local file that git does not keep: {shown}",
+                                     f"local results may be linked only from {allowed} documents", shown)
+                    elif not self.code_contracts(path) and not self.inside(item.joined, self.cfg.docs):
+                        self.unchecked["code links in reports, research and plans"].append(f"{path}:{line}")
+                    else:
+                        self.add("links", path, line, f"broken link: {shown}", self.suggest(item.joined), shown)
                     continue
-                if not item.anchor or item.real in self.snap.dirs or item.real == "":
+                if not item.anchor or item.real == "" or item.real in self.snap.dirs:
                     continue
                 if item.real.endswith(".md") and self.snap.is_file(item.real):
                     target = self.doc(item.real)
                     if item.anchor.lower() not in target.anchors:
-                        self.add("links", path, item.ref.line, f"no heading #{item.anchor} in {item.real}",
+                        self.add("links", path, line, f"no heading #{item.anchor} in {item.real}",
                                  self.anchor_hint(target, item.anchor.lower()), shown)
-                elif LINE_ANCHOR.match(item.anchor) and self.current(path):
-                    self.add("docs-to-code", path, item.ref.line, f"line link without a symbol: {shown}",
+                elif LINE_ANCHOR.match(item.anchor) and self.code_contracts(path):
+                    self.add("docs-to-code", path, line, f"line link without a symbol: {shown}",
                              "write `path:line → Symbol` so the reference can be checked", shown)
 
-    # ------------------------------------------------------------ check 2
+    # ------------------------------------------------------------ code-to-docs
 
     def code_ref_hits(self) -> list:
-        pathspecs = (self.cfg.code_roots or ["."]) + self.own_files() + [
-            f":(exclude){self.cfg.docs}",
-            ":(exclude)*.md",
-            f":(exclude){self.cfg.baseline}",
-            f":(exclude){SETTINGS_FILE}",
-        ] + [f":(glob,exclude){glob}" for glob in self.cfg.exclude]
+        pathspecs = (self.cfg.code_roots or ["."]) + [f":(exclude){self.cfg.docs}", ":(exclude)*.md"]
+        pathspecs += self.own_excludes()
         pattern = re.escape(self.cfg.docs) + r"/[^[:space:]]*\.md"
-        return self.snap.grep(["-n", "-E", "-e", pattern], pathspecs)
+        return self.snap.grep(["-E", "-e", pattern], pathspecs)
 
     def check_code_to_docs(self) -> None:
         docs = re.escape(self.cfg.docs)
         stop = r"\s\"'`()<>\[\]{},;|*"
         finder = re.compile(
-            rf"(?<![\w./-])(?:\.\./|/)*({docs}/(?:[^{stop}]+/)*[^{stop}/]+\.md)"
+            rf"(?<![\w./-])(?:\.\./|/)*({docs}/(?:[^{stop}/]+/)*[^{stop}/]+\.md)(?![\w-]|\.\w)"
             rf"(#[^{stop}]*)?(?:\s*,?\s*§\s*(\d+(?:\.\d+)*))?"
         )
-        for parts in (self._code_hits.result() if self._code_hits else self.code_ref_hits()):
-            if len(parts) < 3:
-                continue
-            file, line, content = text(parts[0]), int(parts[1]), text(parts[2])
+        hits = self._code_hits.result() if self._code_hits else self.code_ref_hits()
+        for file, line, content in hits:
             for match in finder.finditer(content):
                 self.stats["references from code"] += 1
                 doc_path, anchor, section = match.group(1), match.group(2), match.group(3)
@@ -863,12 +1197,12 @@ class Warden:
                         self.add("code-to-docs", file, line, f"no section {section} in {doc_path}",
                                  "the section was renumbered or removed", shown)
 
-    # ------------------------------------------------------------ check 3
+    # ------------------------------------------------------------ docs-to-code
 
     def check_docs_to_code(self) -> None:
-        paths = []
+        line_refs, paths = [], []
         for path in self.md_files():
-            if not self.current(path) or self.genre(path) == "plans":
+            if not self.code_contracts(path):
                 continue
             for line, content in self.doc(path).code:
                 content = content.strip()
@@ -876,17 +1210,25 @@ class Warden:
                     content = content[2:]
                 match = LINE_REF.match(content)
                 if match:
-                    self.check_line_ref(path, line, content, match)
+                    line_refs.append((path, line, content, match))
                 elif self.is_root_path(content):
                     paths.append((path, line, content))
-        self.ignored(self.snap.follow(c.partition("#")[0].rstrip("/")) for _p, _l, c in paths)
+        targets = []
+        for _p, _l, _c, match in line_refs:
+            real = self.snap.resolve(match.group("path"))
+            if real:
+                targets.append(real)
+        self.snap.read_many(targets)
+        for path, line, content, match in line_refs:
+            self.check_line_ref(path, line, content, match)
+        self.ignore.check(self.snap.follow(c.partition("#")[0].rstrip("/")) or c for _p, _l, c in paths)
         for path, line, content in paths:
             self.check_root_path(path, line, content)
 
     def is_root_path(self, content: str) -> bool:
         if "://" in content or "/" not in content or not ROOT_PATH.match(content):
             return False
-        return content.split("/", 1)[0] in self.snap.top_level
+        return content.split("/", 1)[0] in self.snap.roots
 
     def check_root_path(self, path: str, line: int, content: str) -> None:
         target, _, anchor = content.partition("#")
@@ -895,8 +1237,8 @@ class Warden:
         real = self.snap.resolve(target)
         if real is None:
             followed = self.snap.follow(target) or target
-            if self.is_ignored(followed):
-                self.report_missing("docs-to-code", path, line, content, followed)
+            if self.snap.in_submodule(followed) or self.ignore.ignored(followed):
+                self.unchecked["paths to local or submodule files"].append(f"{path}:{line} {content}")
             else:
                 self.add("docs-to-code", path, line, f"path does not exist: {content}", self.suggest(target), content)
             return
@@ -912,14 +1254,16 @@ class Warden:
         if first in self.cfg.external_repos:
             self.unchecked["references to other repositories"].append(f"{path}:{line} {content}")
             return
-        if "/" in file_path and first in self.snap.top_level:
+        if "/" in file_path:
             real = self.snap.resolve(file_path)
-        elif self.cfg.resolve_bare_names and "/" not in file_path:
+        elif self.cfg.resolve_bare_names:
             found = self.snap.by_name(file_path)
             if len(found) > 1:
                 self.add("docs-to-code", path, line, f"ambiguous file name in {content}",
                          "several files have this name: " + ", ".join(found[:4]), content)
                 return
+            if not found and not symbol:
+                return  # a host:port or a version, not a file
             real = found[0] if found else None
         else:
             return
@@ -933,18 +1277,24 @@ class Warden:
                      "write `path:line → Symbol`; line numbers drift silently", content)
             return
         source = self.snap.read_text(real).split("\n")
+        if source and source[-1] == "":
+            source.pop()
         word = re.compile(r"(?<![\w])" + re.escape(symbol) + r"(?![\w])")
         for piece in ranges.split(","):
-            low, _, high = piece.partition("-")
-            low, high = int(low), int(high or low)
-            window = source[max(0, low - 4):high + 3]
-            if any(word.search(l) for l in window):
+            low_text, _, high_text = piece.partition("-")
+            low, high = int(low_text), int(high_text or low_text)
+            if low < 1 or high < low or high > len(source):
+                self.add("docs-to-code", path, line, f"line {piece} does not exist in {real} ({len(source)} lines)",
+                         "fix the line numbers", content)
                 continue
-            now = [str(i) for i, l in enumerate(source, 1) if word.search(l)]
+            window = source[max(0, low - 4):high + 3]
+            if any(word.search(text_line) for text_line in window):
+                continue
+            now = [str(i) for i, text_line in enumerate(source, 1) if word.search(text_line)]
             hint = f"{symbol} now stands at line {', '.join(now[:5])}" if now else f"{symbol} is not in {real} any more"
             self.add("docs-to-code", path, line, f"line {piece} of {real} no longer holds {symbol}", hint, content)
 
-    # ------------------------------------------------------------ check 4
+    # ------------------------------------------------------------ values
 
     def check_values(self) -> None:
         for path in self.md_files():
@@ -963,34 +1313,36 @@ class Warden:
                     else:
                         self.check_generated(doc, marker)
                 except SourceError as exc:
-                    self.add("values", doc.path, marker.line, str(exc), "", marker.attrs or marker.kind)
+                    self.add("values", doc.path, marker.line, str(exc), "", f"{marker.kind} {marker.attrs} | {exc}")
 
     def source(self, attrs: dict):
         if "source" in attrs:
             name = attrs["source"]
             if name not in self.sources:
                 raise SourceError(f"no source named {name} in the project plugins")
-            return self.sources[name](self.ctx)
+            try:
+                return self.sources[name](self.ctx)
+            except SourceError:
+                raise
+            except Exception as exc:
+                raise WardenError(f"plugin source {name} failed: {exc!r}")
         if "json" in attrs:
             file_path, _, json_path = attrs["json"].partition(":")
-            if not self.snap.is_file(file_path):
-                raise SourceError(f"source file does not exist: {file_path}")
+            real = self.real_file(file_path)
             try:
-                data = json.loads(self.snap.read_text(file_path))
+                data = json.loads(self.snap.read_text(real), parse_float=Decimal)
             except ValueError as exc:
                 raise SourceError(f"{file_path} is not valid JSON: {exc}")
             return json_select(data, json_path, attrs.get("where"))
         if "src" in attrs and "re" in attrs:
-            file_path = attrs["src"]
-            if not self.snap.is_file(file_path):
-                raise SourceError(f"source file does not exist: {file_path}")
+            real = self.real_file(attrs["src"])
             try:
                 rx = re.compile(attrs["re"], re.M)
             except re.error as exc:
                 raise SourceError(f"re= does not compile: {exc}")
             if rx.groups != 1:
                 raise SourceError("re= must have exactly one group")
-            body = self.snap.read_text(file_path)
+            body = self.snap.read_text(real)
             if attrs.get("in"):
                 try:
                     region = re.compile(attrs["in"], re.S | re.M)
@@ -998,7 +1350,7 @@ class Warden:
                     raise SourceError(f"in= does not compile: {exc}")
                 found = region.search(body)
                 if not found:
-                    raise SourceError(f"in= matches nothing in {file_path}")
+                    raise SourceError(f"in= matches nothing in {attrs['src']}")
                 body = found.group(1 if region.groups else 0)
             return rx.findall(body)
         raise SourceError("marker needs src= and re=, json=, or source=")
@@ -1006,7 +1358,7 @@ class Warden:
     def check_list(self, doc: MdDoc, marker: Marker) -> None:
         expected = self.source(parse_attrs(marker.attrs))
         if not isinstance(expected, (list, tuple)):
-            raise SourceError("the source of a list must return a list")
+            raise SourceError("the source of a list must return a list; add [*] to a json path")
         expected = [str(v) for v in expected]
         if not expected:
             raise SourceError("the source returned no names")
@@ -1014,8 +1366,9 @@ class Warden:
         for raw in doc.lines[marker.line:]:
             if not raw.strip():
                 break
-            for _s, _e, content in code_spans(raw):
-                token = re.split(r"[\s(]", content.strip(), 1)[0]
+            _visible, spans, _comments, _open = scan_inline(raw, False)
+            for _s, _e, content in spans:
+                token = re.split(r"[\s(]", content.strip(), maxsplit=1)[0]
                 if token:
                     names.append(token)
         if not names:
@@ -1035,7 +1388,8 @@ class Warden:
                 details.append("listed twice: " + ", ".join(doubled))
             if source_doubled:
                 details.append("twice in the source: " + ", ".join(source_doubled))
-            self.add("values", doc.path, marker.line, "list differs from its source", "; ".join(details), marker.attrs)
+            self.add("values", doc.path, marker.line, "list differs from its source", "; ".join(details),
+                     f"lint:list {marker.attrs} | " + "; ".join(details))
 
     def check_value(self, doc: MdDoc, marker: Marker) -> None:
         raw = doc.lines[marker.line - 1]
@@ -1048,9 +1402,10 @@ class Warden:
             if len(got) != 1:
                 raise SourceError(f"the source of a value returned {len(got)} values")
             got = got[0]
-        if normalise_value(shown) != normalise_value(got):
-            self.add("values", doc.path, marker.line, f"value {shown} differs from its source: {got}",
-                     "update the value or the source", marker.attrs)
+        if not same_value(shown, got):
+            shown_got = json.dumps(got) if isinstance(got, bool) or got is None else str(got)
+            self.add("values", doc.path, marker.line, f"value {shown} differs from its source: {shown_got}",
+                     "update the value or the source", f"lint:value {marker.attrs} | {shown} != {shown_got}")
 
     def block_end(self, doc: MdDoc, marker: Marker) -> int:
         for other in doc.markers:
@@ -1061,24 +1416,37 @@ class Warden:
     def render(self, name: str) -> str:
         if name not in self.generators:
             raise SourceError(f"no generator named {name} in the project plugins")
-        return self.generators[name](self.ctx)
+        try:
+            rendered = self.generators[name](self.ctx)
+        except SourceError:
+            raise
+        except Exception as exc:
+            raise WardenError(f"plugin generator {name} failed: {exc!r}")
+        if not isinstance(rendered, str):
+            raise WardenError(f"plugin generator {name} must return text")
+        return rendered
 
     def check_generated(self, doc: MdDoc, marker: Marker) -> None:
         end = self.block_end(doc, marker)
         name = marker.kind.split(":", 1)[1]
-        current = "\n".join(doc.lines[marker.line:end - 1])
-        if normalise_block(current) != normalise_block(self.render(name)):
+        current = normalise_block("\n".join(doc.lines[marker.line:end - 1]))
+        if current != normalise_block(self.render(name)):
             self.add("values", doc.path, marker.line, f"generated block {name} is out of date",
-                     "run warden.py generate", marker.kind)
+                     "run warden.py generate", f"{marker.kind} | {fingerprint(current)}")
 
-    # ------------------------------------------------------------ check 5
+    # ------------------------------------------------------------ genre
 
     def check_genre(self) -> None:
+        known = set(self.cfg.genres) | set(self.cfg.extra)
         for path in self.md_files():
             genre = self.genre(path)
+            if genre == "" and "/" in path[len(self.cfg.docs) + 1:] and not self.in_assets(path):
+                folder = path[len(self.cfg.docs) + 1:].split("/", 1)[0]
+                if folder not in known:
+                    self.add("genre", path, 1, f"folder {folder}/ is not a genre",
+                             "move the document into a genre folder, or add the folder to extraFolders", folder)
             if genre == "spec":
-                doc = self.doc(path)
-                for heading in doc.headings:
+                for heading in self.doc(path).headings:
                     shown = heading_text(heading.raw)
                     for rx in self.cfg.heading_forbidden:
                         if rx.search(shown):
@@ -1094,7 +1462,7 @@ class Warden:
                 continue
             related = self.doc(path).section_ranges(self.cfg.related_headings) if genre == "spec" else []
             for item in self.links[path]:
-                if item.real is None or item.real == "":
+                if item.ref.kind == "definition" or item.real is None or item.real == "":
                     continue
                 if self.in_attic(item.real):
                     self.add("genre", path, item.ref.line, f"link into the attic: {item.ref.target}",
@@ -1106,7 +1474,7 @@ class Warden:
                                  f"a rule must not rest on unbuilt work; list plans under {titles}",
                                  item.ref.target)
 
-    # ------------------------------------------------------------ check 6
+    # ------------------------------------------------------------ reachability
 
     def check_reachability(self) -> None:
         index = self.cfg.index
@@ -1121,20 +1489,26 @@ class Warden:
         while queue:
             current = queue.pop()
             for item in self.links.get(current, []):
+                if item.ref.kind == "definition" or not item.real:
+                    continue
                 real = item.real
-                if real and real.endswith(".md") and real not in seen and self.snap.is_file(real):
+                if real in self.snap.dirs and self.snap.is_file(f"{real}/README.md"):
+                    real = f"{real}/README.md"
+                if real.endswith(".md") and real not in seen and self.snap.is_file(real):
                     seen.add(real)
                     if posixpath.basename(real) == "README.md":
                         queue.append(real)
         for path in sorted(documents - seen):
             folder = posixpath.dirname(path)
-            while folder and not self.snap.is_file(f"{folder}/README.md"):
+            if posixpath.basename(path) == "README.md":
                 folder = posixpath.dirname(folder)
-            parent = f"{folder}/README.md" if folder else index
+            while folder and folder != self.cfg.docs and not self.snap.is_file(f"{folder}/README.md"):
+                folder = posixpath.dirname(folder)
+            parent = f"{folder}/README.md" if folder and folder != self.cfg.docs else index
             self.add("reachability", path, 1, "not reachable from the index",
                      f"list it in {parent}, and make sure that index is linked from above", path)
 
-    # ------------------------------------------------------------ check 7
+    # ------------------------------------------------------------ assets
 
     def asset_entries(self) -> set:
         return {
@@ -1163,11 +1537,14 @@ class Warden:
                 mark_dir(folder)
         for path, resolved in self.links.items():
             for item in resolved:
+                if item.ref.kind == "definition":
+                    continue
                 for link in item.trail:
                     mark(link)
                 if item.real in assets:
                     mark(item.real)
-                elif item.real and item.real in self.snap.dirs and self.in_assets(item.real):
+                elif item.real and item.real in self.snap.dirs and self.in_assets(item.real) \
+                        and item.real not in self.cfg.asset_folders:
                     mark_dir(item.real)
         targets = {}
         for path, mode in self.snap.entries.items():
@@ -1183,7 +1560,6 @@ class Warden:
                     mark(real)
                 elif real and real in self.snap.dirs:
                     mark_dir(real)
-
         mentions = self._mentions.result() if self._mentions else self.asset_mentions(assets)
         for referrer, found in mentions.items():
             if referrer not in assets:
@@ -1208,45 +1584,51 @@ class Warden:
         """Which file mentions which asset by path. Referrers in the attic do not count.
 
         One `git grep` for fixed strings picks the lines that mention an asset
-        name or an asset folder; path-like tokens on those lines are then matched:
-        the last two path components name an asset or a folder anywhere, a bare
-        file name counts only from a file in the same folder. Folder mentions
-        count only from code, scripts and configuration, not from documents.
+        extension, an extensionless asset name or an asset folder. Path-like tokens
+        and quoted strings on those lines are then matched: the last two path
+        components name an asset or a folder anywhere, a bare file name counts only
+        from a file in the same folder. Folder mentions count only from code,
+        scripts and configuration, not from documents.
         """
         by_suffix, by_name, folder_suffix = defaultdict(set), defaultdict(set), defaultdict(set)
         under = defaultdict(list)
+        patterns = set()
         for asset in assets:
             parts = asset.split("/")
-            by_name[parts[-1]].add(asset)
+            name = parts[-1]
+            by_name[name].add(asset)
+            stem, dot, ext = name.rpartition(".")
+            patterns.add("." + ext if dot and stem else name)
             if len(parts) >= 2:
                 by_suffix["/".join(parts[-2:])].add(asset)
             for i in range(2, len(parts)):
                 folder = "/".join(parts[:i])
                 if self.in_assets(folder) and folder not in self.cfg.asset_folders:
-                    folder_suffix["/".join(parts[i - 2:i])].add(folder)
+                    suffix = "/".join(parts[i - 2:i])
+                    folder_suffix[suffix].add(folder)
                     under[folder].append(asset)
-        patterns = sorted(set(by_name) | set(folder_suffix))
+                    patterns.add(suffix)
         mentions = defaultdict(set)
         if not patterns:
             return mentions
-        excludes = [f":(exclude){self.cfg.docs}/attic", f":(exclude){self.cfg.baseline}"]
-        excludes += [f":(glob,exclude){glob}" for glob in self.cfg.exclude]
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as fh:
-            fh.write("\n".join(patterns) + "\n")
-            name = fh.name
+        pathspecs = [".", f":(exclude){self.cfg.docs}/attic"] + self.own_excludes()
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="surrogateescape",
+                                         suffix=".txt", delete=False) as fh:
+            fh.write("\n".join(sorted(patterns)) + "\n")
+            pattern_file = fh.name
         try:
-            hits = self.snap.grep(["-n", "-F", "-f", name], ["."] + excludes)
+            hits = self.snap.grep(["-F", "-f", pattern_file], pathspecs)
         finally:
-            os.unlink(name)
-        for parts in hits:
-            if len(parts) < 3:
-                continue
-            referrer, content = text(parts[0]), text(parts[2])
+            os.unlink(pattern_file)
+        for referrer, _line, content in hits:
             folder_of_referrer = posixpath.dirname(referrer)
             is_document = referrer.endswith(".md")
-            for token in PATH_TOKEN.findall(content):
-                token = token.split("#", 1)[0].split("?", 1)[0].rstrip(".,:;")
-                comps = [c for c in token.split("/") if c not in ("", ".")]
+            candidates = PATH_TOKEN.findall(content)
+            for quoted in QUOTED.finditer(content):
+                candidates.append(next(g for g in quoted.groups() if g is not None))
+            for candidate in candidates:
+                candidate = unquote(candidate.split("#", 1)[0].split("?", 1)[0]).strip().rstrip(".,:;")
+                comps = [c for c in candidate.split("/") if c not in ("", ".")]
                 if not comps:
                     continue
                 found = set()
@@ -1264,13 +1646,15 @@ class Warden:
                     mentions[referrer] |= found
         return mentions
 
-    def check_assets(self) -> None:
+    def unused_assets(self) -> list:
         assets = self.asset_entries()
         self.stats["assets"] += len(assets)
         if not assets:
-            return
-        used = self.used_assets(assets)
-        for asset in sorted(assets - used):
+            return []
+        return sorted(assets - self.used_assets(assets))
+
+    def check_assets(self) -> None:
+        for asset in self.unused_assets():
             self.add("assets", asset, 1, "asset is not used by any document, code or owner",
                      "delete it (warden.py assets --delete), link it, or move it to the attic with its document",
                      asset)
@@ -1278,16 +1662,9 @@ class Warden:
     # ------------------------------------------------------------ run
 
     def run(self, checks) -> None:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            # The two git greps are the slow part; they run while Markdown is parsed.
-            if "code-to-docs" in checks:
-                self._code_hits = pool.submit(self.code_ref_hits)
-            if "assets" in checks:
-                self._mentions = pool.submit(self.asset_mentions, self.asset_entries())
-            self._run(checks)
-
-    def _run(self, checks) -> None:
-        self.collect_links()
+        """Run what the requested checks need, then keep only their violations."""
+        checks = set(checks)
+        needed = {name for name, out in self.PRODUCERS if checks & set(out)}
         table = {
             "links": self.check_links,
             "code-to-docs": self.check_code_to_docs,
@@ -1297,31 +1674,47 @@ class Warden:
             "reachability": self.check_reachability,
             "assets": self.check_assets,
         }
-        for name in CORE_CHECKS:
-            if name in table and name in checks:
-                table[name]()
-        for plugin_check in self.plugin_checks:
-            plugin_check(self.ctx)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            # The two git greps are the slow part; they run while Markdown is parsed.
+            if "code-to-docs" in needed:
+                self._code_hits = pool.submit(self.code_ref_hits)
+            if "assets" in needed:
+                self._mentions = pool.submit(self.asset_mentions, self.asset_entries())
+            self.collect_links()
+            for name, _out in self.PRODUCERS:
+                if name in needed:
+                    table[name]()
+        for name, plugin_check in sorted(self.plugin_checks.items()):
+            try:
+                plugin_check(self.ctx)
+            except Exception as exc:
+                raise WardenError(f"plugin check {name} failed: {exc!r}")
         self.stats["documents"] = len([p for p in self.md_files() if self.inside(p, self.cfg.docs)])
-        # Checks produce violations of neighbouring kinds (a line link found while
-        # checking links). Keep only kinds that were asked for.
-        allowed = set(checks) | {v.check for v in self.violations if v.check not in CORE_CHECKS}
+        allowed = checks | set(self.plugin_checks)
         self.violations = [v for v in self.violations if v.check in allowed]
 
 
 # ---------------------------------------------------------------------- baseline
 
 
-def baseline_counts(raw: str) -> Counter:
+def baseline_counts(raw: str, where: str) -> Counter:
     counts = Counter()
     if not raw.strip():
         return counts
     try:
         data = json.loads(raw)
     except ValueError as exc:
-        raise WardenError(f"baseline is not valid JSON: {exc}")
-    for entry in data.get("entries", []):
-        counts[(entry["check"], entry["file"], entry["key"])] += int(entry.get("count", 1))
+        raise WardenError(f"{where} is not valid JSON: {exc}")
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise WardenError(f"{where}: expected an object with a list of entries")
+    for entry in entries:
+        if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("check", "file", "key")):
+            raise WardenError(f"{where}: every entry needs check, file and key")
+        count = entry.get("count", 1)
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise WardenError(f"{where}: count must be a positive whole number")
+        counts[(entry["check"], entry["file"], entry["key"])] += count
     return counts
 
 
@@ -1331,14 +1724,25 @@ def baseline_text(counts: Counter) -> str:
         for (c, f, k), n in sorted(counts.items())
         if n > 0
     ]
-    return json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n"
+    data = {"version": 1, "entries": entries}
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        rendered.encode("utf-8")
+    except UnicodeEncodeError:
+        rendered = json.dumps(data, ensure_ascii=True, indent=2) + "\n"  # paths that are not UTF-8
+    return rendered
+
+
+def tree_baseline(root: str, rev: str, path: str) -> Counter:
+    raw = run_git(root, ["show", f"{rev}:{path}"], ok=(0, 128))
+    return baseline_counts(text(raw), f"{rev}:{path}") if raw else Counter()
 
 
 def apply_baseline(warden: Warden, checks: set) -> list:
     """Violations not covered by the baseline, plus stale and grown baseline entries."""
     path = warden.cfg.baseline
-    base = baseline_counts(warden.snap.read_text(path)) if warden.snap.is_file(path) else Counter()
-    known = set(checks) | {v.check for v in warden.violations}
+    base = baseline_counts(warden.snap.read_text(path), path) if warden.snap.is_file(path) else Counter()
+    known = set(checks) | set(warden.plugin_checks)
     remaining = Counter({k: n for k, n in base.items() if k[0] in known})
     errors = []
     for violation in warden.violations:
@@ -1354,16 +1758,53 @@ def apply_baseline(warden: Warden, checks: set) -> list:
                 "the violation is gone; run warden.py --accept-baseline to record the improvement",
                 f"{check}\t{file}\t{key}"))
     if warden.snap.staged and os.environ.get(ADOPTING_ENV) != "1":
-        head = run_git(warden.root, ["show", f"HEAD:{path}"], ok=(0, 128))
-        head_counts = baseline_counts(text(head)) if head else Counter()
+        allowed = tree_baseline(warden.root, "HEAD", path)
+        merging = run_git(warden.root, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], ok=(0, 1)).strip()
+        if merging:
+            for ident, count in tree_baseline(warden.root, "MERGE_HEAD", path).items():
+                allowed[ident] = max(allowed[ident], count)
         for ident, count in sorted(base.items()):
-            if count > head_counts.get(ident, 0):
+            if count > allowed.get(ident, 0):
                 check, file, key = ident
                 errors.append(Violation(
                     "baseline", path, 1, f"baseline grew: [{check}] {file}: {key}",
                     f"the baseline may only shrink; while adopting the rules, commit with {ADOPTING_ENV}=1",
                     f"grew\t{check}\t{file}\t{key}"))
     return errors
+
+
+# ------------------------------------------------------------------------ files
+
+
+def safe_target(root: str, path: str) -> str:
+    """The absolute path to write `path` to, refusing anything that leaves the repository."""
+    full = os.path.join(root, path)
+    real_root = os.path.realpath(root)
+    real_parent = os.path.realpath(os.path.dirname(full))
+    if not (real_parent == real_root or real_parent.startswith(real_root + os.sep)):
+        raise WardenError(f"refusing to write {path}: it leads outside the repository")
+    if os.path.islink(full):
+        raise WardenError(f"refusing to write {path}: it is a symbolic link")
+    return full
+
+
+def write_atomic(root: str, path: str, data: bytes) -> None:
+    full = os.path.join(root, path)
+    os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
+    full = safe_target(root, path)
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(full) or ".", prefix=".docs-warden-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if os.path.exists(full):
+            os.chmod(temp, os.stat(full).st_mode & 0o777)
+        else:
+            os.chmod(temp, 0o644)
+        os.replace(temp, full)
+    except BaseException:
+        if os.path.exists(temp):
+            os.unlink(temp)
+        raise
 
 
 # ------------------------------------------------------------------------ output
@@ -1380,8 +1821,8 @@ def print_summary(warden: Warden, errors: int) -> None:
     stats = ", ".join(f"{n} {k}" for k, n in sorted(warden.stats.items()))
     print(f"docs-warden {VERSION}: {errors} error(s). Checked: {stats}.")
     if warden.local_results:
-        print(f"  local results, not in git ({len(warden.local_results)}): " + "; ".join(warden.local_results[:5])
-              + (" …" if len(warden.local_results) > 5 else ""))
+        items = warden.local_results
+        print(f"  local results, not in git ({len(items)}): " + "; ".join(items[:5]) + (" …" if len(items) > 5 else ""))
     for kind, items in sorted(warden.unchecked.items()):
         print(f"  not checked, {kind} ({len(items)}): " + "; ".join(items[:5]) + (" …" if len(items) > 5 else ""))
 
@@ -1390,130 +1831,181 @@ def print_summary(warden: Warden, errors: int) -> None:
 
 
 def find_root(start: str) -> str:
-    out = run_git(start, ["rev-parse", "--show-toplevel"])
-    return text(out).strip()
+    return text(run_git(start, ["rev-parse", "--show-toplevel"])).strip()
 
 
 def command_check(args, root: str) -> int:
-    warden = Warden(root, args.staged, args.config)
-    if args.report:
-        warden.run(set(CORE_CHECKS))
-        by_check = defaultdict(list)
-        for v in warden.violations:
-            by_check[v.check].append(v)
-        for check in sorted(by_check):
-            print(f"== {check}: {len(by_check[check])}")
-            print_violations(by_check[check])
-        print_summary(warden, len(warden.violations))
-        return 0
-    checks = set(warden.cfg.enabled)
-    unknown = checks - set(CORE_CHECKS)
-    if unknown:
-        raise WardenError(f"{SETTINGS_FILE}: unknown checks in enabled: {', '.join(sorted(unknown))}")
-    warden.run(checks)
-    if args.accept_baseline:
-        if warden.snap.staged:
-            raise WardenError("--accept-baseline works on the working tree, not with --staged")
-        path = os.path.join(root, warden.cfg.baseline)
-        old = Counter()
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                old = baseline_counts(fh.read())
-        new = Counter(v.ident() for v in warden.violations)
-        grown = [k for k, n in new.items() if n > old.get(k, 0)]
-        if grown and not args.adopting:
-            print("New violations, not recorded. Fix them; use --adopting only while adopting the rules:")
-            print_violations([v for v in warden.violations if v.ident() in set(grown)])
-            return 1
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(baseline_text(new))
-        print(f"baseline: {sum(new.values())} violation(s) recorded in {warden.cfg.baseline}")
-        return 0
-    errors = apply_baseline(warden, checks)
-    if errors:
-        print_violations(errors)
-    if not args.quiet or errors:
-        print_summary(warden, len(errors))
-    return 1 if errors else 0
+    warden = Warden(root, args.staged, args.config, not args.no_plugins)
+    try:
+        if args.report:
+            warden.run(set(CORE_CHECKS))
+            by_check = defaultdict(list)
+            for v in warden.violations:
+                by_check[v.check].append(v)
+            for check in sorted(by_check):
+                print(f"== {check}: {len(by_check[check])}")
+                print_violations(by_check[check])
+            print_summary(warden, len(warden.violations))
+            return 0
+        checks = set(warden.cfg.enabled)
+        warden.run(checks)
+        if args.accept_baseline:
+            return accept_baseline(warden, args.adopting)
+        errors = apply_baseline(warden, checks)
+        if errors:
+            print_violations(errors)
+        if not args.quiet or errors:
+            print_summary(warden, len(errors))
+        return 1 if errors else 0
+    finally:
+        warden.close()
 
 
-def command_generate(args, root: str) -> int:
-    warden = Warden(root, False, args.config)
-    changed = 0
-    for path in warden.md_files():
-        if warden.in_attic(path):
-            continue
-        doc = warden.doc(path)
-        blocks = [m for m in doc.markers if not m.closing and m.kind.startswith("generated:")]
-        if not blocks:
-            continue
-        lines = list(doc.lines)
-        for marker in reversed(blocks):
-            end = warden.block_end(doc, marker)
-            rendered = normalise_block(warden.render(marker.kind.split(":", 1)[1]))
-            lines[marker.line:end - 1] = rendered.split("\n") if rendered else []
-        new = "\n".join(lines)
-        if new != "\n".join(doc.lines):
-            with open(os.path.join(root, path), "w", encoding="utf-8") as fh:
-                fh.write(new)
-            print(f"updated {path}")
-            changed += 1
-    print(f"{changed} document(s) updated")
+def accept_baseline(warden: Warden, adopting: bool) -> int:
+    path = warden.cfg.baseline
+    old = baseline_counts(warden.snap.read_text(path), path) if warden.snap.is_file(path) else Counter()
+    new = Counter(v.ident() for v in warden.violations)
+    grown = {k for k, n in new.items() if n > old.get(k, 0)}
+    if grown and not adopting:
+        print("New violations, not recorded. Fix them; use --adopting only while adopting the rules:")
+        print_violations([v for v in warden.violations if v.ident() in grown])
+        return 1
+    data = baseline_text(new).encode("utf-8")
+    write_atomic(warden.root, path, data)
+    if warden.snap.staged:
+        sha = text(run_git(warden.root, ["hash-object", "-w", "--stdin"], stdin=data)).strip()
+        run_git(warden.root, ["update-index", "--add", "--cacheinfo", f"100644,{sha},{path}"])
+    where = "the index and " if warden.snap.staged else ""
+    print(f"baseline: {sum(new.values())} violation(s) recorded in {where}{path}")
     return 0
 
 
+def command_generate(args, root: str) -> int:
+    warden = Warden(root, False, args.config, not args.no_plugins)
+    try:
+        changed = 0
+        for path in warden.md_files():
+            if warden.in_attic(path):
+                continue
+            doc = warden.doc(path)
+            blocks = [m for m in doc.markers if not m.closing and m.kind.startswith("generated:")]
+            if not blocks:
+                continue
+            raw = warden.snap.read_bytes(path)
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise WardenError(f"{path} is not valid UTF-8; convert it before generating")
+            bom = decoded.startswith("\ufeff")
+            newline = "\r\n" if "\r\n" in decoded else "\n"
+            lines = list(doc.lines)
+            try:
+                for marker in reversed(blocks):
+                    end = warden.block_end(doc, marker)
+                    rendered = normalise_block(warden.render(marker.kind.split(":", 1)[1]))
+                    lines[marker.line:end - 1] = rendered.split("\n") if rendered else []
+            except SourceError as exc:
+                raise WardenError(f"{path}: {exc}")
+            new = ("\ufeff" if bom else "") + newline.join(lines)
+            if new != decoded:
+                write_atomic(root, path, new.encode("utf-8"))
+                print(f"updated {path}")
+                changed += 1
+        print(f"{changed} document(s) updated")
+        return 0
+    finally:
+        warden.close()
+
+
 def command_assets(args, root: str) -> int:
-    warden = Warden(root, False, args.config)
-    warden.collect_links()
-    assets = warden.asset_entries()
-    unused = sorted(assets - warden.used_assets(assets))
+    warden = Warden(root, False, args.config, not args.no_plugins)
+    try:
+        warden.collect_links()
+        unused = warden.unused_assets()
+    finally:
+        warden.close()
     for path in unused:
         print(path)
-    if args.delete and unused:
-        run_git(root, ["rm", "-q", "--"] + unused)
-        print(f"removed {len(unused)} unused asset(s) with git rm")
-    elif not unused:
+    if not unused:
         print("no unused assets")
+        return 0
+    if args.delete:
+        tracked = {text(p) for p in run_git(root, ["ls-files", "-z"]).split(b"\0") if p}
+        to_remove = [p for p in unused if p in tracked]
+        for start in range(0, len(to_remove), 200):
+            run_git(root, ["--literal-pathspecs", "rm", "-q", "--"] + to_remove[start:start + 200])
+        for path in unused:
+            if path not in tracked:
+                full = safe_target(root, path)
+                if os.path.lexists(full):
+                    os.remove(full)
+        print(f"removed {len(unused)} unused asset(s)")
     return 0
 
 
 SHIM = """#!/bin/sh
 {mark}: checks the documentation in what is being committed.
-# Installed by `warden.py install-hooks`. The logic lives in {script}.
+# Installed by `warden.py install-hooks`; see docs/spec/linter.md of docs-warden.
 dir=$(dirname "$0")
 if [ -x "$dir/{name}.local" ]; then "$dir/{name}.local" "$@" || exit $?; fi
 root=$(git rev-parse --show-toplevel) || exit 1
-exec python3 "$root/{script}" --staged --quiet
+script="$root"/{script}
+# A branch from before the linter was added has no copy of it: nothing to check.
+[ -f "$script" ] || exit 0
+exec python3 "$script" --staged --quiet
 """
 
 
 def command_install_hooks(args, root: str) -> int:
+    if git_version(root) < MIN_GIT:
+        raise WardenError("install-hooks needs git %d.%d or later" % MIN_GIT)
     hooks = text(run_git(root, ["rev-parse", "--git-path", "hooks"])).strip()
     hooks = hooks if os.path.isabs(hooks) else os.path.join(root, hooks)
+    common = text(run_git(root, ["rev-parse", "--git-common-dir"])).strip()
+    common = common if os.path.isabs(common) else os.path.join(root, common)
+    real_hooks = os.path.realpath(hooks)
+    owned = [os.path.realpath(root), os.path.realpath(common)]
+    if not any(real_hooks == base or real_hooks.startswith(base + os.sep) for base in owned):
+        raise WardenError(
+            f"the hooks folder {hooks} is outside this repository (core.hooksPath) and may be shared by "
+            "other repositories; call the linter from your hook manager instead: "
+            "python3 tools/docs-warden/warden.py --staged --quiet")
     script = os.path.relpath(os.path.realpath(__file__), os.path.realpath(root))
     if script.startswith(".."):
         raise WardenError("warden.py must live inside the repository it checks")
-    os.makedirs(hooks, exist_ok=True)
-    for name in ("pre-commit", "pre-merge-commit"):
+    script = script.replace(os.sep, "/")
+    plan = []
+    for name in HOOK_NAMES:
         path = os.path.join(hooks, name)
         local = path + ".local"
-        if os.path.exists(path):
+        ours = False
+        if os.path.isfile(path) and not os.path.islink(path):
             with open(path, encoding="utf-8", errors="replace") as fh:
-                existing = fh.read()
-            if HOOK_MARK not in existing:
-                if os.path.exists(local):
-                    raise WardenError(f"both {path} and {local} exist; merge them by hand")
+                ours = HOOK_MARK in fh.read()
+        if os.path.lexists(path) and not ours and os.path.lexists(local):
+            raise WardenError(f"both {path} and {local} exist; merge them by hand")
+        plan.append((name, path, local, ours))
+    os.makedirs(hooks, exist_ok=True)
+    for name, path, local, ours in plan:
+        if os.path.lexists(path):
+            if ours:
+                os.unlink(path)
+            else:
                 os.rename(path, local)
                 print(f"kept the existing {name} hook as {name}.local; the shim runs it first")
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write(SHIM.format(mark=HOOK_MARK, script=script.replace(os.sep, "/"), name=name))
+            fh.write(SHIM.format(mark=HOOK_MARK, name=name, script=shlex.quote(script)))
         os.chmod(path, 0o755)
         print(f"installed {path}")
     return 0
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except AttributeError:
+            pass
     parser = argparse.ArgumentParser(
         prog="warden.py",
         description="docs-warden: checks that documentation stays findable and true to the code.",
@@ -1522,10 +2014,11 @@ def main(argv=None) -> int:
                         choices=["check", "generate", "assets", "install-hooks"])
     parser.add_argument("--staged", action="store_true", help="check the staged version (for the hook)")
     parser.add_argument("--quiet", action="store_true", help="print nothing when there are no errors")
-    parser.add_argument("--report", action="store_true", help="print every violation of every check; never fail")
+    parser.add_argument("--report", action="store_true", help="print every violation of every check")
     parser.add_argument("--accept-baseline", action="store_true", help="record the current violations")
     parser.add_argument("--adopting", action="store_true", help="allow --accept-baseline to add violations")
-    parser.add_argument("--delete", action="store_true", help="with assets: remove unused assets with git rm")
+    parser.add_argument("--delete", action="store_true", help="with assets: remove unused assets")
+    parser.add_argument("--no-plugins", action="store_true", help="do not load the project's plugins")
     parser.add_argument("--root", help="repository to check (default: the one containing the current directory)")
     parser.add_argument("--config", help=f"settings file to use instead of {SETTINGS_FILE}")
     parser.add_argument("--version", action="version", version=f"docs-warden {VERSION}")
@@ -1541,6 +2034,10 @@ def main(argv=None) -> int:
         return commands[args.command](args, root)
     except WardenError as exc:
         print(f"docs-warden: {exc}", file=sys.stderr)
+        return 2
+    except Exception:
+        print("docs-warden: internal error; please report it with the trace below", file=sys.stderr)
+        traceback.print_exc()
         return 2
 
 

@@ -1,6 +1,14 @@
 # Linter
 
-`warden.py` checks the forms of the [rules](rules.md) that a machine can check. It is one Python file that needs Python 3.9 or later and git, nothing else. A project copies it to `tools/docs-warden/warden.py`, and keeps its settings in `docs-warden.json` at the repository root.
+`warden.py` checks the forms of the [rules](rules.md) that a machine can check.
+
+- **Form.** One Python file; it needs Python 3.9 or later and git 2.24 or later, nothing else.
+- **Placement.** A project copies it to `tools/docs-warden/warden.py`.
+- **Settings.** They live in `docs-warden.json` at the repository root.
+
+## Trust
+
+Project plugins are Python code that the linter imports and runs with your rights. Run it only on repositories you trust, or pass `--no-plugins`. The plugin folder must lie inside the repository.
 
 ## What it reads
 
@@ -8,17 +16,29 @@
 
 **How it works.**
 
-- With `--staged`, every file comes from the git index:
-  - the file list comes from `git ls-files --stage`;
-  - contents come from `git cat-file --batch`;
-  - searches use `git grep --cached`.
+**With `--staged`, every input comes from the git index:**
+- the file list comes from `git ls-files --stage`;
+- contents come from `git cat-file --batch` in batches;
+- searches use `git grep --cached`.
 
-  Documents, link targets, configuration, markers, settings and the baseline all come from the version being committed.
-- Without `--staged`, it reads the working tree. The file list includes untracked files that git does not ignore.
-- It never walks the file system. Build output, dependencies and editor caches are invisible because git does not track them. Binary files are never read; only their paths count.
-- Plugins are loaded from the working tree in both modes.
+Documents, link targets, configuration, markers, settings, `.gitignore` files and the baseline all come from the version being committed. `GIT_INDEX_FILE` is respected, so `git commit <path>` and `git commit -a` are checked as committed. An unresolved merge conflict is a setup error.
 
-**Speed.** The two `git grep` runs are the slowest part: references from code to documents, and mentions of assets. They run in parallel with Markdown parsing.
+**Without `--staged`, it reads the working tree.** The file list and the searches include untracked files that git does not ignore.
+
+**What counts as ignored** is decided by the project's `.gitignore` files of the checked version only. They are copied into an empty scratch repository and asked there, so unstaged edits to `.gitignore`, `.git/info/exclude` and personal exclude files make no difference.
+
+**What it never does:**
+- walk the file system: build output, dependencies and editor caches are invisible because git does not track them;
+- read binary assets: `git grep` skips binary files, and only files named by markers or line references are read as text;
+- depend on the user's git settings for colour and columns in `git grep` output.
+
+Plugins are loaded from the working tree in both modes.
+
+**Speed.** The two `git grep` runs run in parallel with Markdown parsing:
+- references from code to documents;
+- mentions of assets.
+
+The asset search looks for file extensions and folder names, not for every asset name, so it does not slow down as assets multiply.
 
 ## Commands
 
@@ -26,56 +46,71 @@
 |---|---|
 | `warden.py` | check the working tree; exit code 1 on errors |
 | `warden.py --staged --quiet` | check the staged version and print errors only; the hook runs this |
-| `warden.py --report` | print every violation of every check, grouped by check, ignoring the baseline and the `enabled` setting; exit code 0 |
+| `warden.py --report` | print every violation of every check, grouped by check, ignoring the baseline and the `enabled` setting; exit code 0 unless the setup is broken |
 | `warden.py --accept-baseline` | write the current violations of enabled checks to the baseline; refuses if that would add any |
-| `warden.py --accept-baseline --adopting` | the same, allowed to add violations; only while a project adopts the rules |
-| `warden.py generate` | rewrite every generated block from its generator |
-| `warden.py assets` | list unused assets; with `--delete`, remove them with `git rm` |
+| `warden.py --accept-baseline --staged` | the same for the staged version: writes the baseline file and stages it, so unstaged work of others does not leak into it |
+| `warden.py --accept-baseline --adopting` | allowed to add violations; only while a project adopts the rules |
+| `warden.py generate` | rewrite every generated block from its generator, keeping the byte order mark and line endings of the file |
+| `warden.py assets` | list unused assets; with `--delete`, remove them: tracked files with `git --literal-pathspecs rm`, untracked ones from disk |
 | `warden.py install-hooks` | install the hook shims |
 
-`--root` points at another repository, `--config` at a settings file outside it. Exit code 2 means a setup problem: bad settings, a git failure.
+Options:
+- `--root` points at another repository, `--config` at a settings file outside it;
+- `--no-plugins` skips the project plugins.
+
+Exit code 2 means the setup or the environment is broken: bad settings or baseline, a failing plugin, a merge conflict, a git failure, or an internal error, which also prints a trace.
 
 ## Checks
 
-Each check has a name used in the output, in the `enabled` setting and in the baseline. Every error names the file and line, says what is wrong and, where it can, what to do.
+**What a check is.** Each check has a name used in the output, in the `enabled` setting and in the baseline. Every error names the file and line, says what is wrong and, where it can, what to do.
+
+**What `enabled` changes.** Turning a check off never changes what the others find: the linter runs whatever produces the findings of the enabled checks, then keeps only theirs. A link to a missing local file is reported under **local-results**, so with only **links** enabled it is not an error.
 
 ### links
 
-Every Markdown link, image, reference definition and HTML `href` or `src` in a Markdown file outside the attic resolves to an existing file, folder or heading anchor.
+Every link in a Markdown file outside the attic resolves to an existing file, folder or heading anchor. That covers inline links and images, images inside link text, reference definitions, uses of definitions, and HTML `href` and `src` inside tags.
 
 - External targets (with a scheme such as `https:` or starting with `//`) are skipped.
-- A target is URL-decoded and resolved relative to the document. A leading `/` means the repository root. Symbolic links are followed.
-- In `reports/` and `research/`, links to missing files outside `docs/` are not errors. They point at code as it was, and are counted as not checked.
-- A link to a file that git ignores is a local result (see **local-results**).
-- A wrong anchor gets a suggestion: the heading with the same section number, or the closest heading.
+- **Resolution.**
+  - Backslash escapes in a target are removed.
+  - A target is URL-decoded and resolved relative to the document; a leading `/` means the repository root.
+  - Symbolic links are followed component by component, so `..` after a link goes up from its target.
+  - Absolute link targets count only if they point inside the repository.
+- **Not checked.** In `reports/`, `research/` and `plans/`, links to missing files outside `docs/` are counted as not checked: they point at code as it was or as it will be. The same goes for links into submodules.
+- **Local results.** A link to a file that git ignores is reported under **local-results**.
+- **Wrong anchors** get a suggestion: the heading with the same section number, or the closest heading.
 
 ### code-to-docs
 
-References to documents in tracked files outside `docs/` resolve. Markdown files are left to **links** and **docs-to-code**, and the linter's own file is skipped.
+References to documents in tracked files outside `docs/` resolve. Markdown files are left to **links** and **docs-to-code**. The linter's own file, its settings, its baseline and excluded files are skipped.
 
-- A reference is `docs/<path>.md` with an optional `#anchor` and an optional `§ N` after it. One or more leading `../` or `/` are allowed. A match right after another `/` is part of a URL and is ignored.
-- `§ N` is an error unless `sectionRefs` is on; then the document must have a heading that starts with that number.
+- **What a reference is.** `docs/<path>.md`, optionally with `#anchor` and with `§ N` after it.
+  - One or more leading `../` or `/` are allowed.
+  - A match right after another `/` is part of a URL and is ignored.
+  - `.md` must end the name, so `<docs>/x.md.meta` is not a reference.
+- **Anchors.** A heading anchor is checked when present, and is not required.
+- **Section numbers.** `§ N` is an error unless `sectionRefs` is on; then the document must have a heading that starts with that number.
 - A reference to a document in the attic is reported under **genre**.
 
 ### docs-to-code
 
-Applies to current documents: everything outside `reports/`, `research/`, `attic/` and `plans/`, including Markdown files outside `docs/`. Plans may name files that do not exist yet.
+Applies to documents outside `reports/`, `research/`, `plans/` and `attic/`, including Markdown files outside `docs/`.
 
 Only two forms in inline code are contracts:
 
 1. **A path from the repository root.**
-   - Its first component must be a top-level entry of the repository.
+   - Its first component must be a top-level entry of the checked version or of `HEAD`, so a path into a folder deleted by this commit is still checked.
    - It contains no spaces, `* ? < > { } $ | : …`, quotes or `://`.
-   - A leading `./` is dropped, a trailing `/` is allowed, a `#anchor` after a Markdown path is checked.
-   - A missing path is an error; a path that git ignores is a local result.
+   - A leading `./` is dropped, a trailing `/` is allowed, and a `#anchor` after a Markdown path is checked.
+   - A missing path is an error. A path to a file that git ignores, or into a submodule, is counted as not checked: a guide may say where the build goes.
 2. **A line reference `path:line → Symbol`.**
-   - `->` is accepted for `→`, lines may be ranges and lists: `12-14,30`.
-   - The symbol must stand as a whole word within three lines of each named line; otherwise the error says where it stands now.
+   - Form: `->` is accepted for `→`; lines may be ranges and lists: `12-14,30`.
+   - Any line reference whose path contains `/` is a contract, unless its first component is listed in `externalRepos`; then it is counted as not checked.
+   - Each named line must exist, a range must not run backwards, and the symbol must stand as a whole word within three lines of the named lines. Otherwise the error says where the symbol stands now.
    - A line reference without a symbol is an error.
-   - A bare file name resolves only with `resolveBareNames`, and only if it is unique.
-   - A path whose first component is listed in `externalRepos` is counted as not checked.
+   - A bare file name resolves only with `resolveBareNames`, and only if it is unique. A bare name that matches no file and has no symbol, like `127.0.0.1:5432`, is plain text.
 
-A Markdown link with a `#L123` anchor to a source file, in a current document, is an error: it is a line reference without a symbol.
+A Markdown link with a `#L123` anchor to a source file, in these documents, is an error: it is a line reference without a symbol.
 
 Everything else in inline code is plain text.
 
@@ -86,38 +121,53 @@ Markers in Markdown files outside the attic, read outside code blocks and inline
 | Marker | Rule |
 |---|---|
 | `<!-- lint:list … -->` | the names in inline code on the following lines, up to the first empty line, equal the names from the source; duplicates on either side are errors. A name is the inline code up to the first space or `(`. |
-| `<!-- lint:value … -->VALUE<!-- /lint:value -->` | on one line; the value equals the source. If both sides read as numbers they are compared as numbers: spaces, no-break and thin spaces are ignored, a comma counts as a decimal point. Otherwise they are compared as text without surrounding `*`, `` ` `` and `_`. |
+| `<!-- lint:value … -->VALUE<!-- /lint:value -->` | on one line; the value equals the source (see below). |
 | `<!-- generated:NAME -->` … `<!-- /generated:NAME -->` | the lines between equal what the plugin generator `NAME` returns, ignoring trailing spaces and blank lines at the edges. |
+
+How a value is compared:
+- **Numbers** are compared exactly as decimals: spaces, no-break and thin spaces are ignored, and a single comma counts as a decimal point.
+- **`true`, `false` and `null`** are compared as JSON words.
+- **Anything else** is compared as text without surrounding `*`, `` ` `` and `_`.
 
 Sources of a list or a value:
 
-- `src=<file> re=<expression>`, optionally with `in=<expression>`.
+- **`src=<file> re=<expression>`**, optionally with `in=<expression>`.
   - The expression has exactly one group and finds the names in the file.
   - `in=` first narrows the file to its first match: group 1 if it has one, otherwise the whole match.
-- `json=<file>:<path>`.
+- **`json=<file>:<path>`.**
   - The path is dot-separated; `[*]` takes every element of an array, `[3]` one element.
-  - `where=<field>!=<value>` or `where=<field>==<value>` filters the elements of the last `[*]`. The value is read as JSON (`true`, `3`, `"x"`), and a missing field counts as `null`.
-- `source=<name>`: a function from a project plugin.
+  - `where=<field>!=<value>` or `where=<field>==<value>` filters the elements of the last `[*]`. The value is read as JSON, and a missing field counts as `null`.
+  - JSON numbers are read exactly.
+- **`source=<name>`:** a function from a project plugin.
+
+Source files are found through symbolic links.
+
+A violation of a marker is keyed by the marker and the mismatch itself. A baseline entry for one wrong value does not cover a different wrong value under the same marker.
 
 ### genre
 
-- Spec headings must not match `specHeadingForbidden`. By default these are a date, a milestone or iteration number like `M4.2` or `I25`, `Proposal` and `Decision`.
-- A spec document may link to `plans/` only inside a section whose heading is one of `relatedPlansHeadings`.
-- Nothing outside the attic links into it: neither documents nor code.
-- Report file names match `reportNamePattern`, except `README.md`.
+- **Spec headings** must not match `specHeadingForbidden`. By default these are a date, a milestone or iteration number like `M4.2` or `I25`, `Proposal` and `Decision`.
+- **Plans.** A spec document may link to `plans/` only inside a level-two section whose heading is one of `relatedPlansHeadings`. Where a reference link is used counts, not where it is defined. The position of that section in the document is not checked.
+- **Attic.** Nothing outside the attic links into it: neither documents nor code.
+- **Report names** match `reportNamePattern`, except `README.md`.
+- **Folders.** A Markdown file in a folder under `docs/` that is neither a genre, nor in `extraFolders`, nor an asset folder is an error. Documents directly in `docs/` are allowed while a project migrates.
 
 ### reachability
 
-Every Markdown file under `docs/` outside the attic and the asset folders is reachable from the index (`docs/README.md` by default). Reachable means linked from the index, or from a `README.md` that is itself reachable. Links from other documents do not count.
+Every Markdown file under `docs/` outside the attic and the asset folders must be reachable from the index (`docs/README.md` by default).
+
+- **What reachable means.** Linked from the index, or from a `README.md` that is itself reachable.
+- **Folder links.** A link to a folder reaches the `README.md` inside it.
+- **What does not count.** Links from other documents and reference definitions that nothing uses.
 
 ### assets
 
 Every file and symbolic link in the asset folders is used, except Markdown files, which are documents. A file is used when:
 
-- a Markdown link outside the attic points to it, directly or through a symbolic link, or points to a folder that contains it;
+- a link outside the attic points to it, directly or through a symbolic link, or points to a folder that contains it. A link to an asset folder itself does not count, or one link would excuse every file;
 - it lies in a folder from `assetOwners` whose owner exists; if the owner does not, that is an error of its own;
 - a symbolic link outside the asset folders points to it;
-- a tracked text file outside the attic mentions it by path:
+- a tracked text file outside the attic mentions it by path. The linter's settings and baseline do not count. Candidates are path-like words and quoted strings, so paths with spaces count; `%20` is decoded.
   - the last two path components (`art/pic.png`) count from anywhere;
   - a bare file name counts only from a file in the same folder;
   - the last two components of an asset folder count only from files that are not Markdown;
@@ -127,7 +177,7 @@ Computed paths, such as an icon name joined to a folder in code, are not seen. S
 
 ### local-results
 
-A link or path to a file that git ignores is allowed only in documents of the genres in `localResultsAllowedIn` (`reports` and `research` by default). There it is counted and listed in the summary. Elsewhere it is an error.
+A Markdown link to a file that git ignores is allowed only in documents of the genres in `localResultsAllowedIn` (`reports` and `research` by default). There it is counted and listed in the summary. Elsewhere it is an error.
 
 ## Baseline
 
@@ -135,43 +185,45 @@ A link or path to a file that git ignores is allowed only in documents of the ge
 
 **How it works.**
 
-- **Format.** The baseline (`tools/docs-warden/baseline.json` by default) lists violations as check, file, key and count. The key is the offending text, such as the link target or the heading, not the line number, so editing elsewhere in the file does not disturb it.
+- **Format.** The baseline (`tools/docs-warden/baseline.json` by default) lists violations as check, file, key and count. The key is the offending text, such as the link target or the heading, not the line number, so editing elsewhere in the file does not disturb it. A malformed baseline is a setup error.
 - **Matching.** A violation that matches an entry with count left is accepted; any other is an error.
-- **Stale entries.** An entry whose count exceeds the violations still found is an error too, until `--accept-baseline` removes it. So fixing one old violation and adding another in the same file does not pass, and every improvement is recorded.
-- **Growth.** With `--staged`, the baseline being committed is compared with the one in `HEAD`. Any entry that grew is an error unless the commit runs with `DOCS_WARDEN_ADOPTING=1`.
+- **Stale entries.** An entry whose count exceeds the violations still found is an error too, until `--accept-baseline` removes it. Plugin checks count as known even when they find nothing, so their stale entries are reported as well.
+- **Growth.** With `--staged`, the baseline being committed is compared with the one in `HEAD`, and during a merge with the larger of `HEAD` and `MERGE_HEAD`. Any entry that grew is an error unless the commit runs with `DOCS_WARDEN_ADOPTING=1`.
+- **Writing.** The baseline is written atomically. Paths that are not valid UTF-8 are escaped in the JSON.
 - **Renames.** A renamed document carries no entries with it: the old entries go stale and the violations show up under the new name.
 
 ## Summary
 
-Without `--quiet`, a run ends with the number of errors, counts of what it checked (documents, links, references, markers, assets) and what it could not check:
-- local results;
-- code links in reports and research;
-- references to other repositories.
+Without `--quiet`, a run ends with the number of errors and counts of what it checked: documents, links, references, markers, assets. It also lists what it could not check: local results, code links in reports, research and plans, links into submodules, paths to local or submodule files, references to other repositories.
 
 ## Supported Markdown
 
-**Code**
-- Fenced code blocks with ``` or `~~~`, closed by a fence of the same character at least as long.
+**Code and comments**
+- Fenced code blocks with ``` or `~~~` at any indentation, closed by a fence of the same character at least as long.
 - Inline code spans of any number of backticks.
 - HTML comments, also across lines.
 
-Nothing inside them is a link. Markers are comments, so they are read before comments are removed but after inline code is.
+These are found left to right in one pass, so `<!--` inside inline code opens no comment. Nothing inside them is a link. Markers are comments, so they are read from the comments that pass finds.
 
 **Links**
-- Inline links and images with optional titles, angle-bracket targets and balanced parentheses.
-- Reference definitions `[id]: target`; footnotes `[^1]:` are not links.
-- `href` and `src` attributes.
+- **Inline.** Inline links and images, with optional titles, angle-bracket targets, escaped characters and one level of balanced parentheses. Link text may span lines within a paragraph, and images inside link text are found.
+- **References.** Definitions `[id]: target`, followed only by an optional title. `[decided 2026-11-14]: text` is not a definition, and footnotes `[^1]:` are not links. Full, collapsed and shortcut uses of a definition are found.
+- **HTML.** `href` and `src` attributes count inside HTML tags only; `id` and `name` there define anchors.
 
 **Headings**
-- ATX headings `#` to `######`. Setext headings (underlined) are not recognised.
-- Indented code blocks are not recognised; use fences.
-- Heading anchors follow GitHub:
-  - the rendered text: link text without the link, inline code content, no emphasis markers or tags;
+- ATX headings `#` to `######`, also inside block quotes.
+- **Anchors** follow GitHub:
+  - the rendered text: link text without the link, inline code content, no emphasis markers or tags, HTML entities decoded, escaped characters kept;
   - lower case;
-  - letters, marks, numbers, `_` and `-` of any script are kept, every space becomes a hyphen, everything else is removed;
-  - repeated headings get `-1`, `-2`.
-- `<a name>` and `<a id>` also define anchors.
+  - letters, marks, decimal digits, `_` and `-` of any script are kept, every space becomes a hyphen, everything else is removed;
+  - repeated headings get `-1`, `-2`, skipping anchors already taken.
 - Anchors are compared without regard to case; paths with it.
+
+**Not recognised**
+- setext headings (underlined);
+- indented code blocks (use fences);
+- headings inside list items;
+- link text that spans a blank line.
 
 ## Settings
 
@@ -184,7 +236,7 @@ Nothing inside them is a link. Markers are comments, so they are read before com
 | `assetFolders` | `<docs>/assets` | folders checked by **assets** |
 | `assetOwners` | none | folder → file whose existence keeps the folder used |
 | `codeRoots` | whole repository | where **code-to-docs** looks |
-| `exclude` | none | glob patterns of files no check reads |
+| `exclude` | none | git glob patterns of files that are not checked; links into them are still resolved |
 | `externalRepos` | none | first path components that name other repositories |
 | `resolveBareNames` | `false` | resolve `File.cs:12 → Symbol` by a unique file name |
 | `sectionRefs` | `false` | allow `docs/x.md § N` in code |
@@ -196,36 +248,61 @@ Nothing inside them is a link. Markers are comments, so they are read before com
 | `baseline` | `tools/docs-warden/baseline.json` | baseline file |
 | `pluginsDir` | `tools/docs-warden/plugins` | folder of plugin modules |
 
-An unknown key is an error.
+**Validation.** Every key is type-checked. Paths must stay inside the repository. An unknown key or a wrong type is a setup error.
+
+**`exclude` patterns** follow git's glob rules and are relative to the repository root:
+- `*` stays inside one folder;
+- `**/` crosses folders;
+- `notes/**` covers everything under `notes/`.
 
 ## Plugins
 
-Every `.py` file in the plugin folder (except those starting with `_`) is loaded. A plugin may define three names:
+Every `.py` file in the plugin folder (except those starting with `_`) is imported as a module under its own name, so dataclasses and similar code work. A plugin may define three names:
 
 - **`SOURCES`:** a dict of name → function returning a list (for `lint:list`) or a value (for `lint:value`);
 - **`GENERATORS`:** a dict of name → function returning the Markdown of a generated block;
-- **`CHECKS`:** a list of functions that report violations of their own.
+- **`CHECKS`:** a dict of check name → function that reports violations. A check name must not be one of the core checks.
 
 Each function receives a context with:
-- `read_text(path)` and `read_json(path)`, which read from the same snapshot as the checks;
+- `read_text(path)` and `read_json(path)`, which read from the same snapshot as the checks and follow symbolic links;
 - `exists(path)`;
 - `files(prefix)`;
 - `root`, `staged` and `settings`;
 - `add(check, file, line, message, hint, key)`.
 
-Violations from plugin checks always count and use the baseline like any other.
+Violations from plugin checks always block and use the baseline like any other. A plugin that raises an exception is a setup error naming the plugin.
 
 ## Hooks
 
-`install-hooks` writes shims named `pre-commit` and `pre-merge-commit` into the folder `git rev-parse --git-path hooks` names. That is normally `.git/hooks`, or the folder of `core.hooksPath` if a project already uses one.
+`install-hooks` writes shims named `pre-commit` and `pre-merge-commit` into the folder `git rev-parse --git-path hooks` names.
 
-- A shim calls `python3 <path of warden.py> --staged --quiet` from the repository root.
-- An existing hook of the same name is renamed to `<name>.local`, and the shim runs it first. Running `install-hooks` again replaces only the shim.
-- Other hooks, including the Git LFS hooks, are not touched.
+- **Where.** If that folder lies outside the repository, as with a `core.hooksPath` shared by several repositories, the command refuses and suggests calling the linter from the existing hook manager. It needs git 2.24 or later, which introduced `pre-merge-commit`.
+- **What the shim does.**
+  - It calls `python3` with the shell-quoted path of `warden.py` relative to the repository root, with `--staged --quiet`.
+  - On a branch that has no copy of `warden.py` yet, such as a hotfix branch from before the linter, it does nothing.
+- **Existing hooks.**
+  - Everything is checked before anything is changed.
+  - An existing hook of the same name, also a symbolic link, is renamed to `<name>.local`, and the shim runs it first. A hook that decides what to do by its own name (`$0`) sees `<name>.local` instead; such a hook should call the linter itself.
+  - Running `install-hooks` again replaces only the shim.
+  - Other hooks, including the Git LFS hooks, are not touched.
+
+## What the linter does not check
+
+These rules are kept by people and agents:
+- **meaning:** whether the prose matches the code;
+- **decisions:** whether a decision sits inside its rule, and the dates of decision marks;
+- **the spec:** what goes into `## Tried and dropped`, and where `## Related plans` stands;
+- **reports and research:**
+  - whether reports state their revision and link to code by permalink;
+  - whether reports stay unchanged after they close;
+  - whether research states its question and marks facts and ideas;
+- **plans:** whether a closed plan was retold into the spec.
 
 ## Tried and dropped
 
 - **Three separate `git grep` runs for asset mentions** (2026-12): by path suffix, by bare name, and by folder with an extended regular expression. On a repository of about six thousand files they took 3.3 seconds. One fixed-string search with matching in Python takes about 0.7.
+- **Searching for every asset name** (2026-12). The search grew with the number of assets: 2.6 seconds for about 1400 names. Searching for extensions and folder names and matching in Python takes a fraction of that.
+- **Reading the working tree's `.gitignore` in the staged check** (2026-12). An unstaged edit to `.gitignore` or a personal exclude file changed whether a link counted as broken or as a local result.
 
 ## Related plans
 

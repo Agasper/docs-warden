@@ -20,6 +20,7 @@ This repository follows its own rules, and `warden.py` checks it on every commit
 | Document | Answers |
 |---|---|
 | [2026-12-21-linter-core.md](reports/2026-12-21-linter-core.md) | What the linter core contains, how it was tested, what its first run on a real project found |
+| [2026-12-21-linter-review.md](reports/2026-12-21-linter-review.md) | What two independent reviews of the linter found, what version 0.2.0 fixed, how it was tested |
 
 ## research
 

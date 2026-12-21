@@ -4,7 +4,7 @@ Rules for keeping a project's documentation easy to search and true to the code,
 
 Written for projects where people and coding agents (Claude Code, Codex) write the documentation together and it grows faster than anyone can reread it.
 
-**Status:** rules 0.2, linter 0.1. The linter checks everything listed below; commands for renaming documents and setting up projects are [planned](docs/plans/linter.md).
+**Status:** rules 0.2, linter 0.2. The linter checks everything listed below; commands for renaming documents and setting up projects are [planned](docs/plans/linter.md).
 
 ## The idea in one table
 
@@ -48,18 +48,24 @@ It does not check the meaning of prose. That stays with people and agents.
 - [Linter](docs/spec/linter.md): what `warden.py` reads, its checks, baseline, settings, plugins and hooks.
 - [Linter plan](docs/plans/linter.md): what is left to build.
 - [Report on the linter core](docs/reports/2026-12-21-linter-core.md): tests and the first run on a real project.
+- [Review and version 0.2.0](docs/reports/2026-12-21-linter-review.md): what two independent reviews found and what was fixed.
 - [Approaches considered](docs/research/approaches.md): measurements in two projects, OpenSpec, ADR, Diátaxis, status fields, hook frameworks, and why each was taken or not.
 
 ## Using it
 
-Python 3.9 or later and git; nothing to install.
+Python 3.9 or later and git 2.24 or later; nothing to install.
+
+**Trust.** The linter imports the project's plugins from `tools/docs-warden/plugins/` and runs them with your rights. Run it only on repositories you trust, or pass `--no-plugins`.
 
 1. Copy `warden.py` into your project as `tools/docs-warden/warden.py`.
-2. Copy the [index template](templates/docs/README.md) to `docs/README.md` and add the [agent snippet](templates/AGENTS-snippet.md) to `AGENTS.md` and `CLAUDE.md`.
+2. Copy the [index template](templates/docs/README.md) to `docs/README.md`. For every folder you keep, create its `README.md`; remove the rows of folders you do not have. Add the [agent snippet](templates/AGENTS-snippet.md) to `AGENTS.md` and `CLAUDE.md`.
 3. Add `docs-warden.json` at the repository root if the defaults do not fit; every setting is listed in [the linter spec](docs/spec/linter.md#settings).
 4. See what is there: `python3 tools/docs-warden/warden.py --report`.
-5. In an existing project, record the old violations once: `python3 tools/docs-warden/warden.py --accept-baseline --adopting`, and commit with `DOCS_WARDEN_ADOPTING=1`. Then follow [adopting the rules](docs/spec/rules.md#11-adopting-the-rules-in-an-existing-project).
-6. Install the hook: `python3 tools/docs-warden/warden.py install-hooks`. Existing hooks, including Git LFS, keep working.
+5. In an existing project, record the old violations once with `python3 tools/docs-warden/warden.py --accept-baseline --adopting`, and commit with `DOCS_WARDEN_ADOPTING=1`. Then follow [adopting the rules](docs/spec/rules.md#11-adopting-the-rules-in-an-existing-project). In a new project, fix what the report shows until `python3 tools/docs-warden/warden.py` passes.
+6. Install the hook: `python3 tools/docs-warden/warden.py install-hooks`.
+   - Existing hooks, including Git LFS, keep working.
+   - Branches without the linter can still commit.
+   - If your hooks live in a folder shared by several repositories (`core.hooksPath`), the command refuses; call `python3 tools/docs-warden/warden.py --staged --quiet` from your hook manager instead.
 
 Tests: `python3 -m unittest discover -s tests`.
 

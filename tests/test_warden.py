@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +57,8 @@ class Repo:
                     os.remove(full)
                 continue
             os.makedirs(os.path.dirname(full), exist_ok=True)
+            if os.path.lexists(full):
+                os.remove(full)
             if isinstance(content, Link):
                 os.symlink(content.target, full)
             else:
@@ -68,28 +71,41 @@ class Repo:
              "-c", "commit.gpgsign=false", *args],
             cwd=self.path, env=self.env, check=check, capture_output=True, text=True)
 
-    def commit(self, message, verify=False):
-        self.git("add", "-A")
-        args = ["commit", "-q", "-m", message] + ([] if verify else ["--no-verify"])
-        return self.git(*args, check=False)
+    def commit(self, message, verify=False, expect_ok=True, paths=()):
+        if not paths:
+            self.git("add", "-A")
+        args = ["commit", "-q", "-m", message] + ([] if verify else ["--no-verify"]) + list(paths)
+        result = self.git(*args, check=False)
+        if expect_ok and result.returncode != 0:
+            raise AssertionError(f"commit failed: {result.stdout}{result.stderr}")
+        return result
 
-    def warden(self, *args, env=None):
+    def warden(self, *args, env=None, script=WARDEN):
         run_env = dict(self.env)
         run_env.update(env or {})
-        proc = subprocess.run([sys.executable, WARDEN, "--root", self.path, *args],
+        proc = subprocess.run([sys.executable, script, "--root", self.path, *args],
                               env=run_env, capture_output=True, text=True)
         return proc.returncode, proc.stdout + proc.stderr
 
+    def install_copy(self, folder="tools/docs-warden"):
+        os.makedirs(os.path.join(self.path, folder), exist_ok=True)
+        target = os.path.join(self.path, folder, "warden.py")
+        shutil.copy(WARDEN, target)
+        return target
+
+    def exists(self, rel):
+        return os.path.lexists(os.path.join(self.path, rel))
+
 
 class WardenTest(unittest.TestCase):
-    def assertPasses(self, repo, *args):
-        code, out = repo.warden(*args)
+    def assertPasses(self, repo, *args, **kwargs):
+        code, out = repo.warden(*args, **kwargs)
         self.assertEqual(code, 0, out)
         return out
 
-    def assertFails(self, repo, *expected, args=()):
-        code, out = repo.warden(*args)
-        self.assertEqual(code, 1, out)
+    def assertFails(self, repo, *expected, args=(), code=1):
+        got, out = repo.warden(*args)
+        self.assertEqual(got, code, out)
         for text in expected:
             self.assertIn(text, out)
         return out
@@ -103,23 +119,47 @@ class LinkTests(WardenTest):
         repo = Repo(self, {"docs/spec/map.md": "# Map\n\nSee [old](gone.md).\n"})
         self.assertFails(repo, "docs/spec/map.md:3  [links] broken link: gone.md")
 
-    def test_anchors_follow_github_for_any_script_and_duplicates(self):
+    def test_anchors_follow_github(self):
         repo = Repo(self, {"docs/spec/map.md": (
-            "# Map\n\n## 2.6 Деревья вкладок\n\n## Пример\n\n## Пример\n\n"
-            "[a](#26-деревья-вкладок) [b](#пример-1) [c](#пример)\n")})
+            "# Map\n\n## 2.6 Деревья вкладок\n\n## A\n\n## A-1\n\n## A\n\n## Меч &amp; Щит\n\n"
+            "## [`World`](map.md)\n\n## The `snake_case` **rule** and \\_private\n\n"
+            "[a](#26-деревья-вкладок) [b](#a) [c](#a-1) [d](#a-2) [e](#меч--щит) [f](#world)"
+            " [g](#the-snake_case-rule-and-_private)\n")})
         self.assertPasses(repo)
         repo.write({"docs/spec/map.md": "# Map\n\n## 2.6 Деревья вкладок\n\n[a](#26-ветки-раздела)\n"})
         self.assertFails(repo, "no heading #26-ветки-раздела", "did you mean #26-деревья-вкладок?")
 
-    def test_heading_with_code_and_emphasis(self):
+    def test_code_comments_and_fences_hide_links(self):
         repo = Repo(self, {"docs/spec/map.md": (
-            "# Map\n\n## The `snake_case` **rule**\n\n[a](#the-snake_case-rule)\n")})
+            "# Map\n\n```\n[x](gone.md)\n```\n\nInline `[x](gone.md)` too.\n\n"
+            "- item\n\n    ```\n    [x](gone.md)\n    ```\n\n"
+            "<!-- [x](gone.md)\n[y](gone.md) -->\n\n[^1]: a footnote\n")})
         self.assertPasses(repo)
 
-    def test_links_inside_code_are_not_links(self):
+    def test_comment_opener_inside_code_does_not_hide_the_rest(self):
         repo = Repo(self, {"docs/spec/map.md": (
-            "# Map\n\n```\n[x](gone.md)\n```\n\nInline `[x](gone.md)` too.\n\n[^1]: a footnote\n")})
+            "# Map\n\nComments start with `<!--`.\n\n[broken](gone.md)\n\n## Regions\n\n[ok](#regions)\n")})
+        out = self.assertFails(repo, "broken link: gone.md")
+        self.assertNotIn("#regions", out)
+
+    def test_image_inside_link_and_link_text_on_two_lines(self):
+        repo = Repo(self, {"docs/spec/map.md": (
+            "# Map\n\n[![shot](../assets/missing.png)](https://example.com)\n\n"
+            "See [the old\nrules](gone.md).\n")})
+        self.assertFails(repo, "broken link: ../assets/missing.png", "docs/spec/map.md:5  [links] broken link: gone.md")
+
+    def test_decision_mark_is_not_a_link_definition(self):
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\n[decided 2026-11-14]: The cap applies to all.\n"})
         self.assertPasses(repo)
+
+    def test_reference_links(self):
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\nSee [the regions][r].\n\n[r]: gone.md\n"})
+        self.assertFails(repo, "broken link: gone.md")
+
+    def test_html_attributes_only_inside_tags(self):
+        repo = Repo(self, {"docs/spec/map.md": (
+            "# Map\n\nThe attributes src=\"demo.png\" and `<a id=\"ghost\">` are text.\n\n[x](#ghost)\n")})
+        self.assertFails(repo, "no heading #ghost")
 
     def test_reports_do_not_check_code_links_but_check_document_links(self):
         repo = Repo(self, {
@@ -128,15 +168,17 @@ class LinkTests(WardenTest):
             "docs/reports/2026-01-01-run.md": "# Run\n\n[code](../../src/Gone.cs)\n",
         })
         out = self.assertPasses(repo)
-        self.assertIn("not checked, code links in reports and research (1)", out)
+        self.assertIn("not checked, code links in reports, research and plans (1)", out)
         repo.write({"docs/reports/2026-01-01-run.md": "# Run\n\n[doc](../spec/gone.md)\n"})
         self.assertFails(repo, "[links] broken link: ../spec/gone.md")
 
-    def test_links_through_a_symbolic_link(self):
+    def test_links_through_symbolic_links(self):
         repo = Repo(self, {
-            "shared/pic.png": "png",
-            "docs/assets/shared": Link("../../shared"),
-            "docs/spec/map.md": "# Map\n\n![p](../assets/shared/pic.png)\n",
+            "shared/images/pic.png": "png",
+            "shared/table.csv": "a,b\n",
+            "docs/assets/shared": Link("../../shared/images"),
+            "docs/spec/map.md": ("# Map\n\n![p](../assets/shared/pic.png)\n\n"
+                                 "[t](../assets/shared/../table.csv)\n"),
         })
         self.assertPasses(repo)
 
@@ -149,6 +191,25 @@ class CodeReferenceTests(WardenTest):
         self.assertFails(repo, "src/A.cs:1  [code-to-docs] no heading #nowhere",
                          "reference to a missing document: docs/spec/gone.md")
 
+    def test_urls_and_longer_names_are_not_references(self):
+        repo = Repo(self, {"src/A.cs": ("// https://example.com/blob/main/docs/spec/gone.md\n"
+                                        "// docs/spec/map.md.meta\n")})
+        self.assertPasses(repo)
+
+    def test_long_path_does_not_hang(self):
+        long_path = "docs/" + "d/" * 40 + "file.txt docs/spec/map.md"
+        repo = Repo(self, {"src/A.cs": f"// {long_path}\n"})
+        start = time.time()
+        self.assertPasses(repo)
+        self.assertLess(time.time() - start, 5)
+
+    def test_git_settings_do_not_change_the_result(self):
+        repo = Repo(self, {"src/A.cs": "// docs/spec/gone.md\n"})
+        repo.git("config", "grep.column", "true")
+        repo.git("config", "color.grep", "always")
+        repo.git("config", "color.ui", "always")
+        self.assertFails(repo, "reference to a missing document: docs/spec/gone.md")
+
     def test_section_numbers(self):
         repo = Repo(self, {"docs/spec/map.md": "# Map\n\n## 1. Regions\n",
                            "src/A.cs": "// docs/spec/map.md §1\n"})
@@ -159,25 +220,48 @@ class CodeReferenceTests(WardenTest):
         self.assertFails(repo, "no section 2 in docs/spec/map.md")
 
     def test_documents_to_code(self):
-        repo = Repo(self, {"docs/spec/map.md": (
+        lines = "\n".join(f"// line {i}" for i in range(1, 15)) + "\nvoid Rebuild() {}\n"
+        repo = Repo(self, {"src/Long.cs": lines, "docs/spec/map.md": (
             "# Map\n\n`src/World.cs`, `World.cs`, `src/World.cs:3 → Rebuild`, `news/<id>/`\n")})
         self.assertPasses(repo)
-        repo.write({"docs/spec/map.md": "# Map\n\n`src/Gone.cs`\n\n`src/World.cs:3`\n\n`src/World.cs:40 → Rebuild`\n"})
+        repo.write({"docs/spec/map.md": ("# Map\n\n`src/Gone.cs`\n\n`src/World.cs:3`\n\n"
+                                         "`src/Long.cs:2 → Rebuild`\n\n`src/World.cs:1-300 → Rebuild`\n")})
         self.assertFails(repo, "path does not exist: src/Gone.cs",
                          "line reference without a symbol",
-                         "Rebuild now stands at line 3")
+                         "Rebuild now stands at line 15",
+                         "line 1-300 does not exist in src/World.cs (4 lines)")
+
+    def test_paths_into_a_folder_deleted_in_this_commit(self):
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\n`src/World.cs:3 → Rebuild`\n"})
+        repo.write({"src/World.cs": None})
+        repo.git("add", "-A")
+        self.assertFails(repo, "line reference to a missing file", args=("--staged",))
+
+    def test_local_files_in_inline_code_are_not_errors(self):
+        repo = Repo(self, {".gitignore": "artifacts/\n.env\n",
+                           "docs/spec/map.md": "# Map\n\nBuild goes to `artifacts/WebGL/`, secrets to `src/.env`.\n"})
+        out = self.assertPasses(repo)
+        self.assertIn("not checked, paths to local or submodule files (1)", out)  # artifacts/ is not a tracked root
+
+    def test_plans_may_name_files_that_do_not_exist_yet(self):
+        repo = Repo(self, {
+            "docs/README.md": "# Docs\n\n- [Spec](spec/README.md)\n- [Plans](plans/README.md)\n",
+            "docs/plans/README.md": "# Plans\n\n- [Next](next.md)\n",
+            "docs/plans/next.md": "# Next\n\nAdd `src/New.cs` and [its test](../../src/NewTests.cs#L1).\n",
+        })
+        self.assertPasses(repo)
 
     def test_bare_names_when_enabled(self):
-        repo = Repo(self, {"docs/spec/map.md": "# Map\n\n`World.cs:3 → Rebuild`\n"},
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\n`World.cs:3 → Rebuild`, `127.0.0.1:5432`\n"},
                     settings={"resolveBareNames": True})
         self.assertPasses(repo)
-        repo.write({"docs/spec/map.md": "# Map\n\n`World.cs:1 → Rebuild`\n\n`World.cs:3 → Gone`\n"})
+        repo.write({"docs/spec/map.md": "# Map\n\n`World.cs:3 → Gone`\n"})
         self.assertFails(repo, "Gone is not in src/World.cs any more")
 
 
 class ValueTests(WardenTest):
-    CONFIG = json.dumps({"price": 1600, "items": [
-        {"key": "a"}, {"key": "b", "off": True}, {"key": "c"}]})
+    CONFIG = json.dumps({"price": 1600, "flag": True, "none": None, "big": 9007199254740993,
+                         "items": [{"key": "a"}, {"key": "b", "off": True}, {"key": "c"}]})
 
     def test_list_from_json_with_filter(self):
         marker = "<!-- lint:list json=config.json:items[*].key where=off!=true -->"
@@ -197,12 +281,17 @@ class ValueTests(WardenTest):
                            "docs/spec/map.md": f"# Map\n\n{marker}\n- `Alpha`\n- `Beta`\n"})
         self.assertPasses(repo)
 
-    def test_single_value(self):
-        line = "Price: <!-- lint:value json=config.json:price -->**1 600**<!-- /lint:value --> credits."
+    def test_single_values(self):
+        line = ("Price <!-- lint:value json=config.json:price -->**1 600**<!-- /lint:value -->, "
+                "flag <!-- lint:value json=config.json:flag -->true<!-- /lint:value -->, "
+                "none <!-- lint:value json=config.json:none -->null<!-- /lint:value -->, "
+                "id <!-- lint:value json=config.json:big -->9007199254740993<!-- /lint:value -->.")
         repo = Repo(self, {"config.json": self.CONFIG, "docs/spec/map.md": f"# Map\n\n{line}\n"})
         self.assertPasses(repo)
-        repo.write({"config.json": json.dumps({"price": 1700})})
-        self.assertFails(repo, "value **1 600** differs from its source: 1700")
+        repo.write({"config.json": self.CONFIG.replace("1600", "1700").replace("9007199254740993",
+                                                                                "9007199254740992")})
+        self.assertFails(repo, "value **1 600** differs from its source: 1700",
+                         "value 9007199254740993 differs from its source: 9007199254740992")
 
     def test_plugin_source_and_generated_block(self):
         plugin = (
@@ -214,14 +303,24 @@ class ValueTests(WardenTest):
                "<!-- generated:table -->\n| x |\n| y |\n<!-- /generated:table -->\n")
         repo = Repo(self, {"config.json": json.dumps({"names": ["x", "y"]}),
                            "tools/docs-warden/plugins/project.py": plugin,
-                           "docs/spec/map.md": doc})
+                           "docs/spec/map.md": doc.replace("\n", "\r\n")})
         self.assertPasses(repo)
         repo.write({"config.json": json.dumps({"names": ["x", "y", "z"]}),
-                    "docs/spec/map.md": doc.replace("`x`, `y`", "`x`, `y`, `z`")})
+                    "docs/spec/map.md": doc.replace("`x`, `y`", "`x`, `y`, `z`").replace("\n", "\r\n")})
         self.assertFails(repo, "generated block table is out of date")
         code, out = repo.warden("generate")
         self.assertEqual(code, 0, out)
         self.assertPasses(repo)
+        with open(os.path.join(repo.path, "docs/spec/map.md"), "rb") as fh:
+            self.assertIn(b"| z |\r\n", fh.read())
+
+    def test_baseline_does_not_hide_a_changed_mismatch(self):
+        line = "Price <!-- lint:value json=config.json:price -->100<!-- /lint:value -->"
+        repo = Repo(self, {"config.json": json.dumps({"price": 110}), "docs/spec/map.md": f"# Map\n\n{line}\n"})
+        repo.warden("--accept-baseline", "--adopting")
+        self.assertPasses(repo)
+        repo.write({"docs/spec/map.md": f"# Map\n\n{line.replace('100', '9999')}\n"})
+        self.assertFails(repo, "value 9999 differs from its source: 110")
 
 
 class GenreTests(WardenTest):
@@ -233,19 +332,32 @@ class GenreTests(WardenTest):
             "docs/plans/market.md": "# Market rework\n",
             "docs/reports/README.md": "# Reports\n\n- [Run](run.md)\n",
             "docs/reports/run.md": "# Run\n",
-            "docs/spec/map.md": ("# Map\n\n## M4.2 Market\n\nSee [plan](../plans/market.md).\n\n"
-                                 "## Related plans\n\n- [Market rework](../plans/market.md)\n"),
+            "docs/spec/map.md": ("# Map\n\n## M4.2 Market\n\nSee [plan](../plans/market.md) and [the plan][p].\n\n"
+                                 "## Related plans\n\n- [Market rework](../plans/market.md)\n\n"
+                                 "[p]: ../plans/market.md\n"),
         })
         out = self.assertFails(repo, "spec heading names an event: M4.2 Market",
-                               "docs/spec/map.md:5  [genre] spec links to a plan",
+                               "docs/spec/map.md:5  [genre] spec links to a plan: ../plans/market.md",
                                "report name does not start with a date: run.md")
-        self.assertNotIn("docs/spec/map.md:9", out)
+        self.assertEqual(out.count("spec links to a plan"), 2, out)
 
     def test_nothing_links_into_the_attic(self):
         repo = Repo(self, {"docs/attic/old.md": "# Old\n\n[broken](nowhere.md)\n",
-                           "docs/spec/map.md": "# Map\n\n[old](../attic/old.md)\n"})
-        out = self.assertFails(repo, "[genre] link into the attic")
+                           "docs/spec/map.md": "# Map\n\n[old](../attic/old.md)\n",
+                           "src/A.cs": "// docs/attic/old.md\n"})
+        out = self.assertFails(repo, "docs/spec/map.md:3  [genre] link into the attic",
+                               "src/A.cs:1  [genre] code refers to a document in the attic")
         self.assertNotIn("nowhere.md", out)
+
+    def test_documents_in_unknown_folders(self):
+        repo = Repo(self, {"docs/notes/x.md": "# X\n"})
+        self.assertFails(repo, "folder notes/ is not a genre")
+
+    def test_only_enabled_checks_block_but_their_findings_are_complete(self):
+        repo = Repo(self, {".gitignore": "artifacts/\n",
+                           "docs/spec/map.md": "# Map\n\n[t](../../artifacts/run.csv) [w](../../src/World.cs#L1)\n"},
+                    settings={"enabled": ["local-results", "docs-to-code"]})
+        self.assertFails(repo, "[local-results] link to a local file", "[docs-to-code] line link without a symbol")
 
 
 class ReachabilityTests(WardenTest):
@@ -255,6 +367,12 @@ class ReachabilityTests(WardenTest):
                          "list it in docs/spec/README.md")
         repo.write({"docs/spec/README.md": "# Spec\n\n- [Map](map.md)\n- [Orphan](orphan.md)\n"})
         self.assertPasses(repo)
+
+    def test_folder_links_reach_their_index_and_definitions_alone_do_not(self):
+        repo = Repo(self, {"docs/README.md": "# Docs\n\n- [Spec](spec/)\n\n[unused]: spec/orphan.md\n",
+                           "docs/spec/orphan.md": "# Orphan\n"})
+        out = self.assertFails(repo, "docs/spec/orphan.md:1  [reachability]")
+        self.assertNotIn("docs/spec/README.md:1  [reachability]", out)
 
 
 class AssetTests(WardenTest):
@@ -279,22 +397,34 @@ class AssetTests(WardenTest):
             "docs/assets/stale.html": "<img src=\"other.png\">\n",
             "docs/assets/other.png": "png",
             "docs/assets/linked.png": "png",
+            "docs/assets/My Icon.png": "png",
             "tools/linked.png": Link("../docs/assets/linked.png"),
-            "tools/importer.cs": "var path = \"../docs/assets/build.py\";\n",
+            "tools/importer.cs": "var build = \"../docs/assets/build.py\";\nvar icon = \"docs/assets/My Icon.png\";\n",
             "docs/spec/map.md": "# Map\n\n[album](../assets/album.html)\n",
         }, settings={"assetOwners": {"docs/assets/icons/": "docs/assets/build.py"}})
-        out = self.assertFails(repo, "docs/assets/stale.html:1  [assets]", "docs/assets/other.png:1  [assets]")
-        for used in ("icons/x.svg", "assets/pic.png", "assets/linked.png", "assets/build.py", "assets/album.html"):
-            self.assertNotIn(f"docs/{used}:1", out.replace("docs/assets/", "docs/assets/"))
+        out = self.assertFails(repo)
+        unused = sorted(line.split(":1  [assets]")[0] for line in out.splitlines() if "[assets] asset is not used" in line)
+        self.assertEqual(unused, ["docs/assets/other.png", "docs/assets/stale.html"], out)
         repo.write({"docs/assets/build.py": None, "tools/importer.cs": "// nothing\n"})
-        self.assertFails(repo, "owner docs/assets/build.py of docs/assets/icons does not exist")
+        out = self.assertFails(repo, "owner docs/assets/build.py of docs/assets/icons does not exist",
+                               "docs/assets/icons/x.svg:1  [assets] asset is not used")
 
-    def test_assets_command_lists_and_deletes(self):
-        repo = Repo(self, {"docs/assets/b.png": "png"})
+    def test_a_link_to_the_asset_folder_does_not_use_everything(self):
+        repo = Repo(self, {"docs/assets/a.png": "png", "docs/spec/map.md": "# Map\n\n[all](../assets/)\n"})
+        self.assertFails(repo, "docs/assets/a.png:1  [assets]")
+
+    def test_assets_delete_takes_names_literally(self):
+        repo = Repo(self, {
+            "docs/assets/icon1.png": "png",
+            "docs/assets/icon[1].png": "png",
+            "docs/spec/map.md": "# Map\n\n![i](../assets/icon1.png)\n",
+        })
+        repo.write({"docs/assets/untracked.png": "png"})
         code, out = repo.warden("assets", "--delete")
         self.assertEqual(code, 0, out)
-        self.assertIn("docs/assets/b.png", out)
-        self.assertFalse(os.path.exists(os.path.join(repo.path, "docs/assets/b.png")))
+        self.assertTrue(repo.exists("docs/assets/icon1.png"))
+        self.assertFalse(repo.exists("docs/assets/icon[1].png"))
+        self.assertFalse(repo.exists("docs/assets/untracked.png"))
 
 
 class LocalResultTests(WardenTest):
@@ -310,6 +440,17 @@ class LocalResultTests(WardenTest):
         self.assertIn("local results, not in git (1)", out)
         repo.write({"docs/spec/map.md": "# Map\n\n[table](../../artifacts/run.csv)\n"})
         self.assertFails(repo, "[local-results] link to a local file that git does not keep")
+
+    def test_staged_check_ignores_unstaged_gitignore_and_personal_excludes(self):
+        repo = Repo(self, {".gitignore": "artifacts/\n",
+                           "docs/spec/map.md": "# Map\n\n[table](../../artifacts/run.csv)\n"})
+        repo.write({".gitignore": "\n"})
+        with open(os.path.join(repo.path, ".git/info/exclude"), "a") as fh:
+            fh.write("other/\n")
+        self.assertFails(repo, "[local-results]", args=("--staged",))
+        repo.write({"docs/spec/map.md": "# Map\n\n[x](../../other/run.csv)\n"})
+        repo.git("add", "docs/spec/map.md")
+        self.assertFails(repo, "[links] broken link: ../../other/run.csv", args=("--staged",))
 
 
 class StagedTests(WardenTest):
@@ -329,6 +470,17 @@ class StagedTests(WardenTest):
         repo.git("add", "src/New.cs")
         self.assertPasses(repo, "--staged")
 
+    def test_merge_conflict_is_a_setup_error(self):
+        repo = Repo(self)
+        repo.git("checkout", "-q", "-b", "other")
+        repo.write({"docs/spec/map.md": "# Map\n\nOther.\n"})
+        repo.commit("other")
+        repo.git("checkout", "-q", "-")
+        repo.write({"docs/spec/map.md": "# Map\n\nMain.\n"})
+        repo.commit("main")
+        repo.git("merge", "other", check=False)
+        self.assertFails(repo, "unresolved merge conflict in docs/spec/map.md", args=("--staged",), code=2)
+
 
 class BaselineTests(WardenTest):
     def test_adopting_recording_and_shrinking(self):
@@ -339,10 +491,8 @@ class BaselineTests(WardenTest):
         code, out = repo.warden("--accept-baseline", "--adopting")
         self.assertEqual(code, 0, out)
         self.assertPasses(repo)
-        # one old violation fixed and a new one added: the new one is caught
         repo.write({"docs/spec/map.md": "# Map\n\n[new](other.md)\n"})
         self.assertFails(repo, "broken link: other.md", "baseline entry no longer matches")
-        # the old one fixed for real: the improvement must be recorded
         repo.write({"docs/spec/map.md": "# Map\n"})
         self.assertFails(repo, "baseline entry no longer matches")
         code, out = repo.warden("--accept-baseline")
@@ -354,10 +504,24 @@ class BaselineTests(WardenTest):
         repo.warden("--accept-baseline", "--adopting")
         repo.git("add", "-A")
         self.assertFails(repo, "baseline grew", args=("--staged",))
-        code, out = repo.warden("--staged", env={"DOCS_WARDEN_ADOPTING": "1"})
-        self.assertEqual(code, 0, out)
+        self.assertPasses(repo, "--staged", env={"DOCS_WARDEN_ADOPTING": "1"})
         repo.commit("adopt")
         self.assertPasses(repo, "--staged")
+
+    def test_accept_baseline_on_the_staged_version(self):
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\n[a](gone.md)\n",
+                           "docs/spec/README.md": "# Spec\n\n- [Map](map.md)\n- [Two](two.md)\n",
+                           "docs/spec/two.md": "# Two\n\n[b](gone2.md)\n"})
+        repo.warden("--accept-baseline", "--adopting")
+        repo.commit("adopt")
+        repo.write({"docs/spec/map.md": "# Map\n", "docs/spec/two.md": "# Two\n"})
+        repo.git("add", "docs/spec/map.md")  # someone else's fix of two.md stays unstaged
+        code, out = repo.warden("--accept-baseline", "--staged")
+        self.assertEqual(code, 0, out)
+        self.assertPasses(repo, "--staged")
+        staged = repo.git("show", ":tools/docs-warden/baseline.json").stdout
+        self.assertIn("gone2.md", staged)
+        self.assertNotIn("gone.md\"", staged)
 
     def test_renamed_document_moves_its_violation(self):
         repo = Repo(self, {"docs/spec/map.md": "# Map\n\n[old](gone.md)\n"})
@@ -367,31 +531,108 @@ class BaselineTests(WardenTest):
         self.assertFails(repo, "docs/spec/world.md:3  [links] broken link: gone.md",
                          "baseline entry no longer matches: [links] docs/spec/map.md")
 
+    def test_plugin_checks_use_the_baseline(self):
+        plugin = ("def arch(ctx):\n"
+                  "    if ctx.exists('src/Bad.cs'):\n"
+                  "        ctx.add('architecture', 'src/Bad.cs', 1, 'bad dependency', key='Bad')\n"
+                  "CHECKS = {'architecture': arch}\n")
+        repo = Repo(self, {"tools/docs-warden/plugins/arch.py": plugin, "src/Bad.cs": "class Bad {}\n"})
+        self.assertFails(repo, "[architecture] bad dependency")
+        repo.warden("--accept-baseline", "--adopting")
+        self.assertPasses(repo)
+        repo.write({"src/Bad.cs": None})
+        self.assertFails(repo, "baseline entry no longer matches: [architecture]")
+
+
+class RobustnessTests(WardenTest):
+    def test_setup_problems_exit_with_code_2(self):
+        repo = Repo(self, settings={"exclude": "*.tmp"})
+        self.assertFails(repo, "exclude must be a list of strings", code=2)
+        repo.write({"docs-warden.json": json.dumps({"baseline": "../outside.json"})})
+        self.assertFails(repo, "baseline must be a path inside the repository", code=2)
+        repo.write({"docs-warden.json": "{}", "tools/docs-warden/baseline.json": "[]"})
+        self.assertFails(repo, "expected an object with a list of entries", code=2)
+        repo.write({"tools/docs-warden/baseline.json": None,
+                    "tools/docs-warden/plugins/broken.py": "def boom(ctx):\n    raise RuntimeError('x')\n"
+                                                           "CHECKS = {'boom': boom}\n"})
+        self.assertFails(repo, "plugin check boom failed", code=2)
+        self.assertPasses(repo, "--no-plugins")
+        code, out = repo.warden("--config", os.path.join(repo.path, "missing.json"))
+        self.assertEqual(code, 2, out)
+
+    def test_generate_reports_unknown_generators(self):
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\n<!-- generated:nope -->\n<!-- /generated:nope -->\n"})
+        self.assertFails(repo, "no generator named nope", code=1)
+        code, out = repo.warden("generate")
+        self.assertEqual(code, 2, out)
+
+    def test_exclude_uses_git_glob_semantics(self):
+        repo = Repo(self, {"notes/deep/a.md": "[x](gone.md)\n"}, settings={"exclude": ["notes/*.md"]})
+        self.assertFails(repo, "notes/deep/a.md:1  [links] broken link")
+        repo.write({"docs-warden.json": json.dumps({"exclude": ["notes/**"]})})
+        self.assertPasses(repo)
+
 
 class HookTests(WardenTest):
     def test_install_hooks_blocks_a_bad_commit_and_keeps_the_old_hook(self):
         repo = Repo(self)
-        os.makedirs(os.path.join(repo.path, "tools/docs-warden"))
-        shutil.copy(WARDEN, os.path.join(repo.path, "tools/docs-warden/warden.py"))
+        script = repo.install_copy()
         hooks = os.path.join(repo.path, ".git", "hooks")
         os.makedirs(hooks, exist_ok=True)
         old = os.path.join(hooks, "pre-commit")
         with open(old, "w") as fh:
             fh.write("#!/bin/sh\ntouch \"$(git rev-parse --show-toplevel)/old-hook-ran\"\n")
         os.chmod(old, 0o755)
-        proc = subprocess.run([sys.executable, os.path.join(repo.path, "tools/docs-warden/warden.py"),
-                               "--root", repo.path, "install-hooks"],
-                              env=repo.env, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        code, out = repo.warden("install-hooks", script=script)
+        self.assertEqual(code, 0, out)
         self.assertTrue(os.path.exists(old + ".local"))
         repo.write({"docs/spec/map.md": "# Map\n\n[broken](gone.md)\n", ".gitignore": "old-hook-ran\n"})
-        result = repo.commit("bad", verify=True)
+        result = repo.commit("bad", verify=True, expect_ok=False)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("broken link: gone.md", result.stdout + result.stderr)
-        self.assertTrue(os.path.exists(os.path.join(repo.path, "old-hook-ran")))
+        self.assertTrue(repo.exists("old-hook-ran"))
         repo.write({"docs/spec/map.md": "# Map\n"})
-        result = repo.commit("good", verify=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        repo.commit("good", verify=True)
+
+    def test_partial_commit_checks_what_is_committed(self):
+        repo = Repo(self)
+        script = repo.install_copy()
+        repo.commit("add linter")
+        repo.warden("install-hooks", script=script)
+        repo.write({"docs/spec/map.md": "# Map\n\n[broken](gone.md)\n"})
+        result = repo.commit("partial", verify=True, expect_ok=False, paths=["docs/spec/map.md"])
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_branch_without_the_linter_can_still_commit(self):
+        repo = Repo(self)
+        first = repo.git("rev-parse", "HEAD").stdout.strip()
+        script = repo.install_copy()
+        repo.commit("add linter")
+        repo.warden("install-hooks", script=script)
+        repo.git("checkout", "-q", "-b", "old", first)
+        repo.write({"docs/spec/map.md": "# Map\n\nHotfix.\n"})
+        repo.commit("hotfix", verify=True)
+
+    def test_paths_with_shell_characters(self):
+        repo = Repo(self)
+        script = repo.install_copy("tools/a$b c")
+        repo.commit("add linter")
+        code, out = repo.warden("install-hooks", script=script)
+        self.assertEqual(code, 0, out)
+        repo.write({"docs/spec/map.md": "# Map\n\n[broken](gone.md)\n"})
+        result = repo.commit("bad", verify=True, expect_ok=False)
+        self.assertIn("broken link: gone.md", result.stdout + result.stderr)
+
+    def test_refuses_a_hooks_folder_outside_the_repository(self):
+        repo = Repo(self)
+        script = repo.install_copy()
+        shared = tempfile.mkdtemp(prefix="warden-hooks-")
+        self.addCleanup(shutil.rmtree, shared, True)
+        repo.git("config", "core.hooksPath", shared)
+        code, out = repo.warden("install-hooks", script=script)
+        self.assertEqual(code, 2, out)
+        self.assertIn("outside this repository", out)
+        self.assertEqual(os.listdir(shared), [])
 
 
 class ModeTests(WardenTest):
