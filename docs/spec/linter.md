@@ -47,7 +47,7 @@ The asset search looks for file extensions and folder names, not for every asset
 | `warden.py` | check the working tree; exit code 1 on errors |
 | `warden.py --staged --quiet` | check the staged version and print errors only; the hook runs this |
 | `warden.py --report` | print every violation of every check, grouped by check, ignoring the baseline and the `enabled` setting; exit code 0 unless the setup is broken |
-| `warden.py --accept-baseline` | write the current violations of enabled checks to the baseline; refuses if that would add any |
+| `warden.py --accept-baseline` | write the current violations of enabled checks to the baseline; refuses if that would add any. Writing the baseline can change what is found (a document may name the baseline file), so the check runs again until the result settles |
 | `warden.py --accept-baseline --staged` | the same for the staged version: writes the baseline file and stages it, so unstaged work of others does not leak into it |
 | `warden.py --accept-baseline --adopting` | allowed to add violations; only while a project adopts the rules |
 | `warden.py generate` | rewrite every generated block from its generator, keeping the byte order mark and line endings of the file |

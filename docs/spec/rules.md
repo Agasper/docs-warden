@@ -189,6 +189,21 @@ The linter checks that the file and the heading exist. Section numbers (`§11`) 
 
 **Why.** Some material is a pity to delete but no longer true. The attic keeps it out of search results and out of the reader's way.
 
+### 8.1 The temporary folder is not the attic
+
+**Problem.** Builds, logs, run results and screenshots of checks pile up next to material worth keeping. When one folder holds both, nobody dares to empty it, and the needed files exist only on one machine. In one project two such folders grew to seven gigabytes, and the documents linked into them six hundred times.
+
+**Rule.**
+- **One temporary folder, outside git.** A project has exactly one, for example `artifacts/`. Only disposable things go there: builds, logs, dumps, run results, screenshots of checks, intermediate files.
+- **It can be emptied at any time.** So nothing in it may be needed later. Whoever works there keeps it clean: a result that has been read is deleted, and anything worth keeping is moved to its permanent place at once.
+- **Documents never link into it.** A report records the outcome as text and keeps a reference file next to the document.
+- **Everything else is tracked in git, including the making of content:** iterations, sources, prompts, recordings. Otherwise the work cannot be reproduced.
+- **The machine's environment has its own ignored folder** (secrets, keys, service data), which is never emptied and holds no work materials.
+
+**Why.** A folder that is both trash and archive is never emptied and never trusted. The attic is the opposite case: it is tracked and kept, just not maintained.
+
+The linter enforces the "never link" part when the project leaves `localResultsAllowedIn` empty.
+
 ## 9. For coding agents
 
 - Read `docs/README.md` first, then the spec of your area.
@@ -196,6 +211,7 @@ The linter checks that the file and the heading exist. Section numbers (`§11`) 
 - Closing a work item includes closing its plan (§3).
 - If the code and the spec disagree, fix one of them in the same change. Do not leave a note.
 - When you delete or move a document, delete or move its assets (§7).
+- Put only disposable things into the temporary folder, and move anything worth keeping out of it at once (§8.1).
 - Run the linter before committing. Do not bypass the hook to commit unfinished documentation.
 
 ## 10. What the machine checks and what it does not

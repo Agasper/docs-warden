@@ -499,6 +499,12 @@ class BaselineTests(WardenTest):
         self.assertEqual(code, 0, out)
         self.assertPasses(repo)
 
+    def test_a_document_naming_the_baseline_file_before_it_exists(self):
+        repo = Repo(self, {"docs/spec/map.md": "# Map\n\nOld issues: `tools/docs-warden/baseline.json`.\n\n[old](gone.md)\n"})
+        code, out = repo.warden("--accept-baseline", "--adopting")
+        self.assertEqual(code, 0, out)
+        self.assertPasses(repo)
+
     def test_staged_baseline_may_only_shrink(self):
         repo = Repo(self, {"docs/spec/map.md": "# Map\n\n[old](gone.md)\n"})
         repo.warden("--accept-baseline", "--adopting")

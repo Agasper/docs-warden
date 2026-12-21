@@ -8,4 +8,5 @@ Documentation lives in `docs/` and follows the docs-warden rules (`docs/README.m
 - Closing a work item includes closing its plan: invariants and pitfalls are retold into the spec, steps and measurements go to a dated report, the plan is deleted.
 - If the code and the spec disagree, fix one of them in the same change.
 - Deleting or moving a document deletes or moves its assets in the same change.
+- The temporary folder (for example `artifacts/`) holds only disposable things and may be emptied at any time. Anything worth keeping, including iterations and sources of content, goes into git right away.
 - The pre-commit hook runs the documentation linter on the staged version. Do not bypass it with `--no-verify`.

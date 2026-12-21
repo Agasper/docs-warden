@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.parse import unquote
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 MIN_GIT = (2, 24)
 SETTINGS_FILE = "docs-warden.json"
 HOOK_MARK = "# docs-warden shim"
@@ -1850,7 +1850,7 @@ def command_check(args, root: str) -> int:
         checks = set(warden.cfg.enabled)
         warden.run(checks)
         if args.accept_baseline:
-            return accept_baseline(warden, args.adopting)
+            return accept_until_stable(warden, args, root, checks)
         errors = apply_baseline(warden, checks)
         if errors:
             print_violations(errors)
@@ -1859,6 +1859,26 @@ def command_check(args, root: str) -> int:
         return 1 if errors else 0
     finally:
         warden.close()
+
+
+def accept_until_stable(warden: Warden, args, root: str, checks: set) -> int:
+    """Record the baseline, then check again: writing it can change what is found,
+    for example when a document names the baseline file before it exists."""
+    code = accept_baseline(warden, args.adopting)
+    for _ in range(3):
+        if code != 0:
+            return code
+        again = Warden(root, args.staged, args.config, not args.no_plugins)
+        try:
+            again.run(checks)
+            path = again.cfg.baseline
+            written = baseline_counts(again.snap.read_text(path), path) if again.snap.is_file(path) else Counter()
+            if Counter(v.ident() for v in again.violations) == written:
+                return 0
+            code = accept_baseline(again, args.adopting)
+        finally:
+            again.close()
+    return code
 
 
 def accept_baseline(warden: Warden, adopting: bool) -> int:
