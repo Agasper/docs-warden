@@ -1,28 +1,15 @@
 # <Project> — documentation
 
-Documentation follows the [docs-warden rules](https://github.com/Agasper/docs-warden/blob/main/docs/spec/rules.md). In short: `spec/` is how it works now, `plans/` is what comes next, `reports/` is what was done, `research/` is how others do it. Read the spec of your area first.
+Documentation follows the [docs-warden rules](https://github.com/Agasper/docs-warden/blob/main/docs/spec/rules.md). Read the spec of your area first.
 
-## spec
-
-| Document | Answers |
+| I want to know | Go to |
 |---|---|
-| [example.md](spec/example.md) | How … works and why |
+| How something works now and why | [spec/](spec/README.md) |
+| How to do something | [guides/](guides/README.md) |
+| What comes next | [plans/roadmap.md](plans/roadmap.md), [open questions](plans/open-questions.md) |
+| What was done and checked | [reports/](reports/README.md) |
+| How others solve it | [research/](research/README.md) |
 
-## plans
+`attic/` holds side material that is not maintained. `assets/` holds images, mockups, data and scripts that documents use; a file nobody uses is deleted.
 
-| Document | Answers |
-|---|---|
-| [roadmap.md](plans/roadmap.md) | What comes next and in what order |
-| [open-questions.md](plans/open-questions.md) | What is still undecided |
-
-## reports
-
-| Document | Answers |
-|---|---|
-
-## research
-
-| Document | Answers |
-|---|---|
-
-`attic/` holds side material that is not maintained. `assets/` holds images, mockups, data and scripts.
+Each folder's `README.md` lists its documents, one line each: what question it answers. A small project may list them here instead.

@@ -2,9 +2,10 @@
 
 Documentation lives in `docs/` and follows the docs-warden rules (`docs/README.md` links to them). Start with `docs/README.md`, then the spec of your area.
 
-- `docs/spec/` describes only what works in the main branch, in the present tense. Plans go to `docs/plans/`, history to `docs/reports/`, studies to `docs/research/`.
-- A decision is written inside its rule as problem → rule → why, with one `[decided YYYY-MM-DD]` mark. No separate decision paragraphs, no copies in other documents.
+- `docs/spec/` describes only what is in force in the main branch, in the present tense. Procedures go to `docs/guides/`, plans to `docs/plans/`, history to `docs/reports/`, studies to `docs/research/`.
+- A decision is written inside its rule as problem → rule → why. No separate decision paragraphs, no copies in other documents. Add `[decided YYYY-MM-DD]` only when the date is known.
+- Values that live in code or configuration are not copied by hand: use a `lint:list` or `lint:value` marker, or a generated block.
 - Closing a work item includes closing its plan: invariants and pitfalls are retold into the spec, steps and measurements go to a dated report, the plan is deleted.
 - If the code and the spec disagree, fix one of them in the same change.
-- Line references to code are written `File.cs:123 → Symbol`. Lists that repeat code or configuration stay under their `lint:list` marker.
-- The pre-commit hook runs the documentation linter. Do not bypass it with `--no-verify`.
+- Deleting or moving a document deletes or moves its assets in the same change.
+- The pre-commit hook runs the documentation linter on the staged version. Do not bypass it with `--no-verify`.
