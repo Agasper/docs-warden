@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, unquote
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 MIN_GIT = (2, 24)
 SETTINGS_FILE = "docs-warden.json"
 HOOK_MARK = "# docs-warden shim"
@@ -111,14 +111,25 @@ class SourceError(Exception):
 # --------------------------------------------------------------------------- git
 
 
-def run_git(root: str, args: list, stdin: bytes = None, ok=(0,)) -> bytes:
+def run_git(root: str, args: list, stdin: bytes = None, ok=(0,), env: dict = None) -> bytes:
     proc = subprocess.run(
-        ["git", *args], cwd=root, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ["git", *args], cwd=root, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
     )
     if proc.returncode not in ok:
         message = proc.stderr.decode("utf-8", "replace").strip()
         raise WardenError(f"git {' '.join(args[:3])}: {message}")
     return proc.stdout
+
+
+def detached_environment(root: str) -> dict:
+    """The environment without the variables that tie git to the project's repository.
+
+    A hook gets GIT_DIR when the commit is made in a linked worktree. With it,
+    `git init` in a scratch folder would open the project's repository instead
+    and write core.bare = true to the settings that all its worktrees share.
+    """
+    local = set(text(run_git(root, ["rev-parse", "--local-env-vars"])).split())
+    return {key: value for key, value in os.environ.items() if key not in local}
 
 
 def text(raw: bytes) -> str:
@@ -369,10 +380,12 @@ class IgnoreRules:
         self.snap = snap
         self.cache = {}
         self.folder = None
+        self.env = None
 
     def _prepare(self) -> None:
+        self.env = detached_environment(self.snap.root)
         self.folder = tempfile.mkdtemp(prefix="docs-warden-ignore-")
-        run_git(self.folder, ["-c", "init.templateDir=", "init", "-q"])
+        run_git(self.folder, ["-c", "init.templateDir=", "init", "-q"], env=self.env)
         sources = [p for p in self.snap.files() if posixpath.basename(p) == ".gitignore"]
         self.snap.read_many(sources)
         for path in sources:
@@ -392,6 +405,7 @@ class IgnoreRules:
             ["-c", f"core.excludesFile={os.devnull}", "check-ignore", "-z", "--stdin", "--no-index"],
             stdin=("\0".join(need) + "\0").encode("utf-8", "surrogateescape"),
             ok=(0, 1),
+            env=self.env,
         )
         hits = {text(p) for p in out.split(b"\0") if p}
         for path in need:

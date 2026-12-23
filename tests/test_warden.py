@@ -776,6 +776,25 @@ class HookTests(WardenTest):
         result = repo.commit("partial", verify=True, expect_ok=False, paths=["docs/spec/map.md"])
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_commit_in_a_linked_worktree_leaves_the_repository_alone(self):
+        repo = Repo(self)
+        script = repo.install_copy()
+        repo.commit("add linter")
+        repo.warden("install-hooks", script=script)
+        with open(os.path.join(repo.path, ".git/info/exclude"), "a") as fh:
+            fh.write("other/\n")
+        settings = repo.read(".git/config")
+        linked = tempfile.mkdtemp(prefix="warden-test-linked-")
+        self.addCleanup(shutil.rmtree, linked, True)
+        repo.git("worktree", "add", "-q", "-b", "linked", linked)
+        with open(os.path.join(linked, "docs/spec/map.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Map\n\n[x](../../other/run.csv)\n")
+        # Git gives the hook GIT_DIR only in a linked worktree.
+        result = repo.git("-C", linked, "commit", "-q", "-a", "-m", "linked", check=False)
+        self.assertEqual(repo.read(".git/config"), settings)
+        self.assertIn("broken link: ../../other/run.csv", result.stdout + result.stderr)
+        self.assertEqual(repo.git("status", "--short").stdout, "")
+
     def test_a_branch_without_the_linter_can_still_commit(self):
         repo = Repo(self)
         first = repo.git("rev-parse", "HEAD").stdout.strip()

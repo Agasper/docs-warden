@@ -25,7 +25,7 @@ Documents, link targets, configuration, markers, settings, `.gitignore` files an
 
 **Without `--staged`, it reads the working tree.** The file list and the searches include untracked files that git does not ignore.
 
-**What counts as ignored** is decided by the project's `.gitignore` files of the checked version only. They are copied into an empty scratch repository and asked there, so unstaged edits to `.gitignore`, `.git/info/exclude` and personal exclude files make no difference.
+**What counts as ignored** is decided by the project's `.gitignore` files of the checked version only. They are copied into an empty scratch repository and asked there, so unstaged edits to `.gitignore`, `.git/info/exclude` and personal exclude files make no difference. The scratch repository does not see `GIT_DIR` and the other variables that git passes to hooks, so a commit in a linked worktree changes nothing in the project's repository.
 
 **What it never does:**
 - walk the file system: build output, dependencies and editor caches are invisible because git does not track them;
@@ -331,6 +331,7 @@ These rules are kept by people and agents:
 - **Searching for every asset name** (2026-12). The search grew with the number of assets: 2.6 seconds for about 1400 names.
 - **Many fixed-string patterns on the index** (2026-12). With about 400 patterns, `git grep --cached` took 96 seconds on a repository of about eight thousand files; a regular expression with a few hundred alternatives did not finish in two minutes. One expression with about twenty alternatives takes about a second.
 - **Reading the working tree's `.gitignore` in the staged check** (2026-12). An unstaged edit to `.gitignore` or a personal exclude file changed whether a link counted as broken or as a local result.
+- **Running the scratch repository in the environment of the hook** (2026-12). In a linked worktree git gives the hook `GIT_DIR`, so `git init` opened the project's repository and wrote `core.bare = true` to its shared settings. After that `git status` failed in the main working tree.
 
 ## Related plans
 
